@@ -179,7 +179,7 @@ async def test_visit_cancel_notifies_trackers_and_reports_success() -> None:
 
 @pytest.mark.parametrize(
     ("target", "lookup"),
-    [("@ALICE", "username"), ("322363419", "telegram_id")],
+    [("@ALICE", "username"), ("ALICE", "username"), ("322363419", "telegram_id")],
 )
 async def test_visit_track_resolves_handles_and_numeric_ids(target, lookup) -> None:
     actor = _user(1, 10, "actor")

@@ -249,11 +249,9 @@ async def _list_tracking(
 
 async def _resolve_target(target: str, user_service: UserService) -> User | None:
     """Resolve an @handle or numeric Telegram ID to a known Botka user."""
-    if target.startswith("@") and len(target) > 1:
-        return await user_service.get_user_by_username(target)
     if target.isdecimal():
         return await user_service.get_user(int(target))
-    return None
+    return await user_service.get_user_by_username(target)
 
 
 def _format_user_list(heading: str, users: Sequence[User]) -> str:
