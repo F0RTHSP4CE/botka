@@ -56,13 +56,15 @@ class UsbutlerService:
         return _JINGLE_LIST.validate_json(response.raise_for_status().content)
 
     async def upload_jingle(
-        self, user_id: int, audio: bytes, *, slot: int | None = None
+        self, user_id: int, wav: bytes, *, slot: int | None = None
     ) -> Jingle:
         path = f"/users/{user_id}/jingles"
         if slot is None:
-            response = await self._request("POST", path, content=audio)
+            response = await self._request("POST", f"{path}?fade=false", content=wav)
         else:
-            response = await self._request("PUT", f"{path}/{slot}", content=audio)
+            response = await self._request(
+                "PUT", f"{path}/{slot}?fade=false", content=wav
+            )
         return Jingle.model_validate_json(response.raise_for_status().content)
 
     async def get_jingle(self, user_id: int, slot: int) -> bytes:
@@ -85,8 +87,7 @@ class UsbutlerService:
         timeout = httpx.Timeout(timeout_seconds)
         headers = {"X-API-Key": self._settings.usbutler_token or ""}
         if content is not None:
-            headers["Content-Type"] = "application/octet-stream"
-            # The upload endpoint waits for the decoder before responding.
+            headers["Content-Type"] = "audio/wav"
             timeout = httpx.Timeout(max(timeout_seconds, 60.0), connect=timeout_seconds)
         async with httpx.AsyncClient(timeout=timeout) as client:
             return await client.request(

@@ -20,6 +20,12 @@ async def test_jingle_buttons_manage_the_senders_slots(settings, monkeypatch):
     audio = b"source audio"
     wav = b"normalized WAV"
 
+    def prepare(source):
+        assert source == audio
+        return wav
+
+    monkeypatch.setattr("botka.handlers.doors.jingles.prepare_jingle", prepare)
+
     def usbutler(request: httpx.Request) -> httpx.Response:
         assert request.headers["X-API-Key"] == "test-key"
         path = request.url.path
@@ -33,8 +39,9 @@ async def test_jingle_buttons_manage_the_senders_slots(settings, monkeypatch):
         operation = request.method
         slot = int(path[-1]) if path[-1].isdigit() else None
         if operation in ("POST", "PUT"):
-            assert request.headers["Content-Type"] == "application/octet-stream"
-            assert request.content == audio
+            assert request.headers["Content-Type"] == "audio/wav"
+            assert request.url.params == httpx.QueryParams(fade="false")
+            assert request.content == wav
             slot = 1 if slot is None else slot
             slots[slot] = {"slot": slot, "duration_seconds": 10}
             return httpx.Response(201 if operation == "POST" else 200, json=slots[slot])

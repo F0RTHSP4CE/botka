@@ -5,6 +5,7 @@ Telegram bot backend with async handlers, SQLAlchemy, and Dishka DI.
 ## Requirements
 - Python 3.12+
 - uv
+- FFmpeg for local jingle uploads (included in the Docker image)
 - Docker (optional)
 
 ## Setup

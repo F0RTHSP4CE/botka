@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import replace
 from http import HTTPStatus
@@ -30,6 +31,11 @@ from dishka.integrations.aiogram import FromDishka, inject
 from pydantic import ValidationError
 
 from botka.handlers.doors.utils import usbutler_username
+from botka.services.jingle_audio import (
+    InvalidJingleAudio,
+    JingleAudioUnavailable,
+    prepare_jingle,
+)
 from botka.services.usbutler_service import Jingle, UsbutlerService
 
 router = Router(name=__name__)
@@ -40,6 +46,7 @@ UPLOAD_LIMIT = "Jingle files must be 10 MB or smaller."
 UPLOAD_FORMAT = "Use an audio-only WAV, MP3, or Ogg file (up to 10 MB)."
 SLOTS = (1, 2, 3)
 _upload_events = SimpleEventIsolation()
+_audio_slots = asyncio.Semaphore(2)
 
 
 class JingleAction(CallbackData, prefix="jingle"):
@@ -370,8 +377,21 @@ async def jingle_upload_handler(
             return
 
         try:
+            async with _audio_slots:
+                wav = await asyncio.to_thread(prepare_jingle, audio)
+        except InvalidJingleAudio:
+            await message.reply(UPLOAD_FORMAT)
+            return
+        except JingleAudioUnavailable:
+            logger.exception("Jingle audio processing failed")
+            await message.reply(
+                "Audio processing is temporarily unavailable. Try again later."
+            )
+            return
+
+        try:
             clip = await usbutler_service.upload_jingle(
-                user_id, audio, slot=upload["slot"]
+                user_id, wav, slot=upload["slot"]
             )
         except _USBUTLER_ERRORS as exc:
             notice = _error_text(exc)
