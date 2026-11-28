@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import secrets
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
@@ -588,8 +589,9 @@ async def _do_deposit(
     sender_username: str | None,
     amount: str,
     currency: str,
+    state: FSMContext,
 ) -> None:
-    """Create a Keepz deposit and reply with the payment link."""
+    """Ask the depositor which payment method to use."""
     if not refinance.is_configured:
         await message.reply(_NOT_CONFIGURED)
         return
@@ -598,8 +600,55 @@ async def _do_deposit(
         await message.reply(_NOT_LINKED)
         return
     try:
+        value = Decimal(amount)
+        if (
+            not value.is_finite()
+            or value <= 0
+            or value != value.quantize(Decimal("0.01"))
+        ):
+            raise ValueError
+    except (InvalidOperation, ValueError):
+        await message.reply("Enter a positive amount with at most two decimal places.")
+        return
+    token = secrets.token_hex(4)
+    await state.set_state(None)
+    await state.update_data(
+        deposit={
+            "token": token,
+            "entity_id": entity["id"],
+            "owner": sender_id,
+            "amount": amount,
+            "currency": currency,
+        }
+    )
+    await message.reply(
+        f"Choose a payment method for <b>{html.escape(amount)} {html.escape(currency)}</b>:",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="🇬🇪 Keepz", callback_data=f"rf_pay:{token}:keepz"
+                    ),
+                    InlineKeyboardButton(
+                        text="💳 Stripe", callback_data=f"rf_pay:{token}:stripe"
+                    ),
+                ]
+            ]
+        ),
+    )
+
+
+async def _do_keepz_deposit(
+    message: Message,
+    refinance: RefinanceClient,
+    sender_id: int,
+    entity_id: int,
+    amount: str,
+    currency: str,
+) -> None:
+    try:
         deposit = await refinance.create_keepz_deposit(
-            entity_id=entity["id"],
+            entity_id=entity_id,
             amount=amount,
             currency=currency,
         )
@@ -628,7 +677,7 @@ async def _do_deposit(
             [
                 InlineKeyboardButton(
                     text="🔄 Check payment",
-                    callback_data=f"rf_dep:check:{deposit_id}:{entity['id']}:{sender_id}",
+                    callback_data=f"rf_dep:check:{deposit_id}:{entity_id}:{sender_id}",
                 )
             ]
         )
@@ -753,6 +802,7 @@ async def deposit_handler(
         message.from_user.username,
         amount,
         currency,
+        state,
     )
 
 
