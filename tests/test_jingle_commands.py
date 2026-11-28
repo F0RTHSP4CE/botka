@@ -59,7 +59,7 @@ async def test_jingle_buttons_manage_the_senders_slots(
             assert request.url.params == httpx.QueryParams(fade="false")
             assert request.content == wav
             slot = 1 if slot is None else slot
-            slots[slot] = {"slot": slot, "duration_seconds": 10}
+            slots[slot] = {"slot": slot, "duration_seconds": 15}
             return httpx.Response(201 if operation == "POST" else 200, json=slots[slot])
         if slot is None:
             return httpx.Response(200, json=list(slots.values()))
@@ -165,6 +165,7 @@ async def test_jingle_buttons_manage_the_senders_slots(
             _, prompt = await tap(menu, "Add jingle")
             assert isinstance(prompt, EditMessageText)
             assert "Send an audio file or voice message" in prompt.text
+            assert "The first 15 seconds are kept." in prompt.text
 
             def reject_audio(_audio):
                 raise InvalidJingleAudio
@@ -181,9 +182,9 @@ async def test_jingle_buttons_manage_the_senders_slots(
             status, saved, menu = await send(document=audio_file)
             assert status.text == processing and status.disable_notification
             assert saved.message_id == status_id
-            assert saved.text == "Saved a 10-second jingle in slot 1."
+            assert saved.text == "Saved a 15-second jingle in slot 1."
             assert menu.message_id == 100
-            assert "1. 10 seconds" in menu.text
+            assert "1. 15 seconds" in menu.text
             assert ("POST", "/api/users/42/jingles") in requests
 
             [group_menu] = await send(text="/jingle", chat=group)
@@ -212,9 +213,9 @@ async def test_jingle_buttons_manage_the_senders_slots(
             )
             assert status.text == processing and status.chat_id == group["id"]
             assert saved.message_id == status_id
-            assert saved.text == "Saved a 10-second jingle in slot 2."
+            assert saved.text == "Saved a 15-second jingle in slot 2."
             assert group_menu.message_id == 200
-            assert "2. 10 seconds" in group_menu.text
+            assert "2. 15 seconds" in group_menu.text
             assert ("PUT", "/api/users/42/jingles/2") in requests
 
             _, preview = await tap(group_menu, "Preview 2", chat=group, menu_id=200)

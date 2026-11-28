@@ -6,7 +6,7 @@ import math
 import subprocess
 import wave
 
-MAX_SECONDS = 10
+MAX_SECONDS = 15
 SAMPLE_RATE = 44_100
 CHANNELS = 2
 TARGET_LUFS = -10

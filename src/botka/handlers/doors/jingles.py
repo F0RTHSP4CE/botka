@@ -34,6 +34,7 @@ from botka.db.models import User as UserRecord
 from botka.db.models import UserTier
 from botka.handlers.doors.utils import usbutler_username
 from botka.services.jingle_audio import (
+    MAX_SECONDS,
     InvalidJingleAudio,
     JingleAudioUnavailable,
     prepare_jingle,
@@ -307,7 +308,10 @@ async def jingle_action_handler(
                 if message.chat.type == "private"
                 else "Reply to this message with an audio file or voice message."
             )
-            text = f"{target}\n\n{instruction}\n{UPLOAD_FORMAT} The first 10 seconds are kept."
+            text = (
+                f"{target}\n\n{instruction}\n{UPLOAD_FORMAT} "
+                f"The first {MAX_SECONDS} seconds are kept."
+            )
             if action == "add":
                 text += (
                     "\n\nIf all three slots are full, this replaces the oldest clip."

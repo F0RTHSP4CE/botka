@@ -38,10 +38,16 @@ def measure(wav):
 
 
 @pytest.mark.parametrize(
-    ("format", "codec", "duration"),
-    [("wav", "pcm_s16le", 12), ("mp3", "libmp3lame", 12), ("ogg", "libopus", 1)],
+    ("format", "codec", "duration", "expected_duration"),
+    [
+        ("wav", "pcm_s16le", 18, 15),
+        ("mp3", "libmp3lame", 18, 15),
+        ("ogg", "libopus", 12, 12),
+    ],
 )
-def test_prepare_jingle_crops_and_normalizes_input(format, codec, duration):
+def test_prepare_jingle_crops_and_normalizes_input(
+    format, codec, duration, expected_duration
+):
     source = ffmpeg(
         "-f",
         "lavfi",
@@ -61,7 +67,7 @@ def test_prepare_jingle_crops_and_normalizes_input(format, codec, duration):
             44_100,
             2,
         )
-        assert clip.getnframes() == min(duration, 10) * 44_100
+        assert clip.getnframes() == expected_duration * 44_100
     loudness, peak = measure(stored)
     assert loudness == pytest.approx(-10, abs=0.1)
     assert peak <= -1
