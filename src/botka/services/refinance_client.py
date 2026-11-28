@@ -457,6 +457,46 @@ class RefinanceClient:
         self._raise_for_status(r)
         return r.json()
 
+    async def get_stripe_cards(self, entity_id: int) -> list[dict]:
+        data = await self._get(
+            "/deposits/providers/stripe/authorizations",
+            self._entity_headers(entity_id),
+        )
+        return data.get("items", [])
+
+    async def create_stripe_setup(self, entity_id: int) -> dict:
+        r = await self._http_client.post(
+            f"{self._api_url}/deposits/providers/stripe/authorizations/setup-session",
+            headers=self._entity_headers(entity_id),
+            params={"mode": "entity_dynamic", "automatic_charges": False},
+        )
+        self._raise_for_status(r)
+        return r.json()
+
+    async def sync_stripe_setup(self, entity_id: int, session_id: str) -> dict | None:
+        r = await self._http_client.post(
+            f"{self._api_url}/deposits/providers/stripe/authorizations/sync-session",
+            headers=self._entity_headers(entity_id),
+            params={"checkout_session_id": session_id},
+        )
+        self._raise_for_status(r)
+        return r.json()
+
+    async def charge_stripe_card(
+        self, entity_id: int, authorization_id: int, amount: str, currency: str
+    ) -> dict:
+        r = await self._http_client.post(
+            f"{self._api_url}/deposits/providers/stripe/authorizations/charge",
+            headers=self._entity_headers(entity_id),
+            params={
+                "authorization_id": authorization_id,
+                "amount": amount,
+                "currency": currency,
+            },
+        )
+        self._raise_for_status(r)
+        return r.json()
+
     async def get_deposit(self, entity_id: int, deposit_id: int) -> dict:
         return await self._get(
             f"/deposits/{deposit_id}",

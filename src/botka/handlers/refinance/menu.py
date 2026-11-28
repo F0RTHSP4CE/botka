@@ -66,6 +66,7 @@ async def deposit_amount_handler(
         message.from_user.username,
         amount,
         currency,
+        state,
     )
     await send_main_menu(message)
 

@@ -10,16 +10,27 @@ Callback data format:
 
 from __future__ import annotations
 
+import asyncio
 import html
 from decimal import Decimal
+from weakref import WeakValueDictionary
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 from dishka.integrations.aiogram import FromDishka, inject
 
-from botka.handlers.refinance.commands import _build_balance_message, _do_deposit
+from botka.handlers.refinance.commands import (
+    _build_balance_message,
+    _do_deposit,
+    _do_keepz_deposit,
+)
 from botka.handlers.refinance.dialogs import start_deposit_dialog
 from botka.handlers.refinance.invoice_ui import (
     affordable_currencies,
@@ -36,6 +47,185 @@ from botka.handlers.refinance.invoice_ui import (
 from botka.services.refinance_client import RefinanceClient
 
 router = Router(name=__name__)
+_deposit_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
+async def _show_stripe_cards(
+    callback: CallbackQuery, refinance: RefinanceClient, deposit: dict
+) -> None:
+    cards = await refinance.get_stripe_cards(deposit["entity_id"])
+    token = deposit["token"]
+    rows = []
+    for card in cards:
+        brand = str(card.get("card_brand") or "Card").title()
+        last4 = str(card.get("card_last4") or "????")
+        inactive = " (inactive)" if not card.get("active") else ""
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"💳 {brand} •••• {last4}{inactive}",
+                    callback_data=f"rf_pay:{token}:card:{card['id']}",
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="➕ Add a new card", callback_data=f"rf_pay:{token}:add"
+            )
+        ]
+    )
+    await callback.message.edit_text(
+        f"Choose a card to charge <b>{html.escape(deposit['amount'])} {html.escape(deposit['currency'])}</b>. Tapping a card confirms the charge.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+
+
+@router.callback_query(F.data.startswith("rf_pay:"))
+@inject
+async def deposit_payment_callback(
+    callback: CallbackQuery,
+    refinance: FromDishka[RefinanceClient],
+    state: FSMContext,
+) -> None:
+    parts = (callback.data or "").split(":")
+    token = parts[1] if len(parts) > 1 else ""
+    lock = _deposit_locks.get(token)
+    if lock is None:
+        lock = asyncio.Lock()
+        _deposit_locks[token] = lock
+    async with lock:
+        await _deposit_payment(callback, refinance, state)
+
+
+async def _deposit_payment(
+    callback: CallbackQuery, refinance: RefinanceClient, state: FSMContext
+) -> None:
+    if callback.message is None or not isinstance(callback.message, Message):
+        await callback.answer("No message context.", show_alert=True)
+        return
+    parts = (callback.data or "").split(":")
+    data = await state.get_data()
+    deposit = data.get("deposit") or {}
+    if (
+        len(parts) < 3
+        or parts[1] != deposit.get("token")
+        or callback.from_user.id != deposit.get("owner")
+    ):
+        await callback.answer(
+            "This deposit has expired or belongs to another user.", show_alert=True
+        )
+        return
+    action = parts[2]
+    try:
+        if action == "stripe":
+            await _show_stripe_cards(callback, refinance, deposit)
+        elif action == "add":
+            setup = await refinance.create_stripe_setup(deposit["entity_id"])
+            url = setup.get("checkout_session_url")
+            if not url:
+                raise ValueError("Stripe did not provide a card setup link")
+            setup_button = InlineKeyboardButton(text="➕ Add card with Stripe", url=url)
+            if callback.message.chat.type != "private":
+                try:
+                    await callback.message.bot.send_message(
+                        chat_id=deposit["owner"],
+                        text="Add your card with Stripe, then return to the deposit message.",
+                        reply_markup=InlineKeyboardMarkup(
+                            inline_keyboard=[[setup_button]]
+                        ),
+                    )
+                except Exception:
+                    await callback.answer(
+                        "Open a private chat with the bot first, then try again.",
+                        show_alert=True,
+                    )
+                    return
+            deposit["setup_session_id"] = setup["checkout_session_id"]
+            await state.update_data(deposit=deposit)
+            rows = [] if callback.message.chat.type != "private" else [[setup_button]]
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text="🔄 I've added my card",
+                        callback_data=f"rf_pay:{parts[1]}:refresh",
+                    )
+                ]
+            )
+            await callback.message.edit_text(
+                (
+                    "Card setup link sent privately. "
+                    if callback.message.chat.type != "private"
+                    else ""
+                )
+                + "Add your card with Stripe, then return here and tap ‘I've added my card’.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+            )
+        elif action == "refresh":
+            session_id = deposit.get("setup_session_id")
+            if not session_id or not await refinance.sync_stripe_setup(
+                deposit["entity_id"], session_id
+            ):
+                await callback.answer(
+                    "Card setup is not complete yet.", show_alert=True
+                )
+                return
+            await _show_stripe_cards(callback, refinance, deposit)
+        elif action in ("keepz", "card"):
+            if action == "card":
+                if len(parts) != 4 or not parts[3].isdigit():
+                    await callback.answer("Invalid card.", show_alert=True)
+                    return
+                cards = await refinance.get_stripe_cards(deposit["entity_id"])
+                if not any(str(card["id"]) == parts[3] for card in cards):
+                    await callback.answer(
+                        "This card is no longer available.", show_alert=True
+                    )
+                    return
+            await callback.message.edit_text(
+                "Processing your deposit…", reply_markup=None
+            )
+            await state.update_data(deposit=None)
+            if action == "keepz":
+                await _do_keepz_deposit(
+                    callback.message,
+                    refinance,
+                    deposit["owner"],
+                    deposit["entity_id"],
+                    deposit["amount"],
+                    deposit["currency"],
+                )
+                await callback.message.edit_text(
+                    "See the message below for your Keepz deposit."
+                )
+            else:
+                result = await refinance.charge_stripe_card(
+                    deposit["entity_id"],
+                    int(parts[3]),
+                    deposit["amount"],
+                    deposit["currency"],
+                )
+                await callback.message.edit_text(
+                    f"✅ Deposit <b>{html.escape(deposit['amount'])} {html.escape(deposit['currency'])}</b> "
+                    f"completed (#{result['id']})."
+                )
+        else:
+            await callback.answer("Invalid deposit action.", show_alert=True)
+            return
+    except TelegramBadRequest:
+        await callback.answer(
+            "This deposit has already been processed.", show_alert=True
+        )
+        return
+    except Exception as exc:
+        if action in ("keepz", "card"):
+            await callback.message.edit_text(
+                "Could not confirm the deposit. Check your balance or deposit history before trying again."
+            )
+        else:
+            await callback.answer(f"Stripe error: {str(exc)[:100]}", show_alert=True)
+            return
+    await callback.answer()
 
 
 def _parse_tx_parts(data: str) -> tuple[int, int, int | None] | None:
@@ -411,6 +601,7 @@ async def invoice_deposit_callback(
         callback.from_user.username,
         format(amount, "f"),
         currency,
+        state,
     )
     await callback.answer()
 
@@ -498,7 +689,9 @@ async def transfer_confirm_callback(
     tx_id, actor_entity_id, actor_telegram_id = parsed
 
     if actor_telegram_id is not None and callback.from_user.id != actor_telegram_id:
-        await callback.answer("Only the sender can confirm this transfer.", show_alert=True)
+        await callback.answer(
+            "Only the sender can confirm this transfer.", show_alert=True
+        )
         return
 
     try:
@@ -542,7 +735,9 @@ async def transfer_cancel_callback(
     tx_id, actor_entity_id, actor_telegram_id = parsed
 
     if actor_telegram_id is not None and callback.from_user.id != actor_telegram_id:
-        await callback.answer("Only the sender can cancel this transfer.", show_alert=True)
+        await callback.answer(
+            "Only the sender can cancel this transfer.", show_alert=True
+        )
         return
 
     try:
@@ -554,7 +749,9 @@ async def transfer_cancel_callback(
         await callback.answer(f"Failed to cancel: {str(exc)[:100]}", show_alert=True)
         return
 
-    await callback.message.edit_text(f"❌ Transfer #{tx_id} cancelled.", reply_markup=None)
+    await callback.message.edit_text(
+        f"❌ Transfer #{tx_id} cancelled.", reply_markup=None
+    )
     await callback.answer("Cancelled.")
 
 
@@ -646,10 +843,14 @@ async def request_cancel_callback(
             transaction_id=tx_id,
         )
     except Exception as exc:
-        await callback.answer(f"Failed to delete request: {str(exc)[:100]}", show_alert=True)
+        await callback.answer(
+            f"Failed to delete request: {str(exc)[:100]}", show_alert=True
+        )
         return
 
-    await callback.message.edit_text(f"❌ Payment request #{tx_id} denied.", reply_markup=None)
+    await callback.message.edit_text(
+        f"❌ Payment request #{tx_id} denied.", reply_markup=None
+    )
     await callback.answer("Denied.")
 
 
@@ -677,8 +878,13 @@ async def request_author_cancel_callback(
         return
     tx_id, requester_entity_id, requester_telegram_id = parsed
 
-    if requester_telegram_id is not None and callback.from_user.id != requester_telegram_id:
-        await callback.answer("Only the requester can cancel this request.", show_alert=True)
+    if (
+        requester_telegram_id is not None
+        and callback.from_user.id != requester_telegram_id
+    ):
+        await callback.answer(
+            "Only the requester can cancel this request.", show_alert=True
+        )
         return
 
     try:
@@ -690,7 +896,9 @@ async def request_author_cancel_callback(
         await callback.answer(f"Failed to cancel: {str(exc)[:100]}", show_alert=True)
         return
 
-    await callback.message.edit_text(f"❌ Payment request #{tx_id} cancelled.", reply_markup=None)
+    await callback.message.edit_text(
+        f"❌ Payment request #{tx_id} cancelled.", reply_markup=None
+    )
     await callback.answer("Cancelled.")
 
 
@@ -720,7 +928,9 @@ async def deposit_check_callback(
     deposit_id, entity_id, telegram_id = parsed
 
     if telegram_id is not None and callback.from_user.id != telegram_id:
-        await callback.answer("Only the depositor can check this deposit.", show_alert=True)
+        await callback.answer(
+            "Only the depositor can check this deposit.", show_alert=True
+        )
         return
 
     try:
