@@ -115,7 +115,7 @@ def _welcome_text(message: Message, user_record: User | None) -> str:
     )
 
 
-async def send_main_menu(message: Message, user_record: User | None = None) -> None:
+async def send_main_menu(message: Message, user_record: User | None) -> None:
     kb = guest_menu_kb() if _is_guest(user_record) else main_menu_kb()
     await message.answer(_welcome_text(message, user_record), reply_markup=kb)
 

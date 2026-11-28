@@ -190,4 +190,4 @@ async def need_dialog_text_handler(
         user_record,
         message.from_user,
     )
-    await send_main_menu(message)
+    await send_main_menu(message, user_record)

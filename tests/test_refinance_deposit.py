@@ -1,21 +1,32 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from aiogram.types import Message
+from aiogram import Bot, Dispatcher
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.base import StorageKey
 from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import Chat, Dice, Message, Update, User
+from dishka import Provider, Scope, make_async_container
+from dishka.integrations.aiogram import setup_dishka
 
+from botka.db.models import UserTier
+from botka.db.session import create_sessionmaker
+from botka.handlers import menu
+from botka.handlers.refinance import commands, menu as refinance_menu
 from botka.handlers.refinance.callbacks import (
     deposit_payment_callback,
     invoice_deposit_callback,
 )
 from botka.handlers.refinance.commands import _do_deposit, deposit_handler
 from botka.handlers.refinance.dialogs import DepositDialog
+from botka.middlewares.user_sync import UserSyncMiddleware
+from botka.services.refinance_client import RefinanceClient
+from botka.services.user_service import UserService
 
 
 def _message(chat_type: str) -> MagicMock:
@@ -42,7 +53,8 @@ async def test_private_deposit_without_arguments_starts_amount_dialog() -> None:
     state.set_state.assert_awaited_once_with(DepositDialog.waiting_amount)
     message.reply.assert_awaited_once()
     assert "Enter the amount and currency" in message.reply.await_args.args[0]
-    assert message.reply.await_args.kwargs["reply_markup"] is not None
+    assert "/cancel" in message.reply.await_args.args[0]
+    assert "reply_markup" not in message.reply.await_args.kwargs
 
 
 @pytest.mark.asyncio
@@ -60,6 +72,74 @@ async def test_group_deposit_without_arguments_keeps_compact_usage_hint() -> Non
 
     state.set_state.assert_not_awaited()
     message.reply.assert_awaited_once_with("Usage: <code>/deposit 10 GEL</code>")
+
+
+async def test_private_deposit_text_only_sends_payment_picker(
+    engine, session, settings, monkeypatch
+) -> None:
+    user = User(id=2002, is_bot=False, first_name="Alice", username="alice")
+    user_service = UserService(session, settings)
+    await user_service.ensure_user(1001, "admin")
+    assert await user_service.set_tier(1001, user.id, UserTier.resident)
+
+    refinance = SimpleNamespace(
+        is_configured=True,
+        get_or_link_entity=AsyncMock(return_value={"id": 200}),
+    )
+    provider = Provider()
+    provider.provide(lambda: refinance, provides=RefinanceClient, scope=Scope.APP)
+    container = make_async_container(provider)
+    dispatcher = Dispatcher()
+    for router in (menu.router, commands.router, refinance_menu.router):
+        monkeypatch.setattr(router, "_parent_router", None)
+        dispatcher.include_router(router)
+    setup_dishka(container, dispatcher)
+    dispatcher.message.middleware(
+        UserSyncMiddleware(create_sessionmaker(engine), settings)
+    )
+    telegram_api = AsyncMock()
+    bot = Bot("42:test", session=telegram_api)
+
+    async def send(update_id: int, text: str | None) -> None:
+        message = Message(
+            message_id=update_id,
+            date=datetime.now(timezone.utc),
+            chat=Chat(id=user.id, type="private"),
+            from_user=user,
+            text=text,
+            dice=Dice(emoji="🎲", value=1) if text is None else None,
+        )
+        await dispatcher.feed_update(bot, Update(update_id=update_id, message=message))
+
+    try:
+        await send(1, "/deposit")
+        telegram_api.assert_awaited_once()
+
+        await send(2, "10 gel")
+        assert telegram_api.await_count == 2
+        payment_picker = telegram_api.await_args.args[1]
+        assert payment_picker.text == "Choose a payment method for <b>10 GEL</b>:"
+        keyboard = payment_picker.reply_markup
+        assert [button.text for button in keyboard.inline_keyboard[0]] == [
+            "🇬🇪 Keepz",
+            "💳 Stripe",
+        ]
+
+        await send(3, "/menu")
+        main_menu = telegram_api.await_args.args[1]
+        assert "tier: resident" in main_menu.text
+        assert main_menu.reply_markup == menu.main_menu_kb()
+
+        await send(4, "/deposit")
+        await send(5, None)
+        assert telegram_api.await_count == 4
+        await send(6, "/cancel")
+        assert telegram_api.await_args.args[1].text == "Deposit canceled."
+        await send(7, "20 gel")
+        assert telegram_api.await_count == 5
+        refinance.get_or_link_entity.assert_awaited_once_with(user.id, user.username)
+    finally:
+        await container.close()
 
 
 @pytest.mark.asyncio

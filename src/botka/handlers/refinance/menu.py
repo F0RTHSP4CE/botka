@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from aiogram import F, Router
+from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import Message
@@ -40,22 +41,31 @@ async def menu_deposit_start(
     await start_deposit_dialog(message, state)
 
 
-@router.message(DepositDialog.waiting_amount, F.text != Btn.CANCEL)
+@router.message(
+    DepositDialog.waiting_amount, Command("cancel"), F.reply_to_message.is_(None)
+)
+async def cancel_deposit_handler(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await message.reply("Deposit canceled.")
+
+
+@router.message(
+    DepositDialog.waiting_amount, F.text, ~F.text.startswith("/"), F.text != Btn.CANCEL
+)
 @inject
 async def deposit_amount_handler(
     message: Message,
     refinance: FromDishka[RefinanceClient],
     state: FSMContext,
 ) -> None:
-    await state.clear()
     if message.from_user is None or not message.text:
         return
+    await state.clear()
     parts = message.text.strip().split()
     parsed = _parse_amount_currency(parts)
     if parsed is None:
         await message.reply(
-            "Invalid format. Please use e.g. <code>10 GEL</code>. "
-            "Tap /menu and try again."
+            "Invalid format. Use /deposit and enter an amount like <code>10 GEL</code>."
         )
         return
     amount, currency = parsed
@@ -68,7 +78,6 @@ async def deposit_amount_handler(
         currency,
         state,
     )
-    await send_main_menu(message)
 
 
 # ── Transfer ─────────────────────────────────────────────────────────
@@ -144,4 +153,4 @@ async def transfer_amount_handler(
         amount,
         currency,
     )
-    await send_main_menu(message)
+    await send_main_menu(message, user_record)
