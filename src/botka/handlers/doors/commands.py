@@ -8,13 +8,12 @@ from aiogram.types import Message
 from dishka.integrations.aiogram import inject
 
 from botka.db.models import User, UserTier
-from botka.handlers.menu import Btn
 from botka.handlers.doors.utils import (
-    DOOR_BOTH_ID,
     DOOR_GATE_ID,
     DOOR_MAIN_ID,
     build_open_keyboard,
 )
+from botka.handlers.menu import Btn
 
 router = Router(name=__name__)
 
@@ -27,8 +26,8 @@ async def _do_open(message: Message, user_record: User | None) -> None:
         )
         return
     await message.reply(
-        "Confirm opening the main door and gate.",
-        reply_markup=build_open_keyboard(DOOR_BOTH_ID),
+        "Confirm opening the main door.",
+        reply_markup=build_open_keyboard(DOOR_MAIN_ID),
     )
 
 

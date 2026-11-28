@@ -21,7 +21,7 @@ class CommandInfo:
 COMMANDS: tuple[CommandInfo, ...] = (
     CommandInfo("start", "initialize your user profile"),
     CommandInfo("help", "show this help message"),
-    CommandInfo("open", "open main door and gate (residents/members)", "Doors"),
+    CommandInfo("open", "open only the main door (residents/members)", "Doors"),
     CommandInfo("open_gate", "open the gate", "Doors"),
     CommandInfo(
         "mac", "get a device registration link (residents/members)", "MAC tracker"
