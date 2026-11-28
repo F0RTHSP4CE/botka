@@ -56,7 +56,6 @@ async def test_jingle_buttons_manage_the_senders_slots(
         slot = int(path[-1]) if path[-1].isdigit() else None
         if operation in ("POST", "PUT"):
             assert request.headers["Content-Type"] == "audio/wav"
-            assert request.url.params == httpx.QueryParams(fade="false")
             assert request.content == wav
             slot = 1 if slot is None else slot
             slots[slot] = {"slot": slot, "duration_seconds": 15}

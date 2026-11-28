@@ -112,11 +112,8 @@ def prepare_jingle(audio: bytes) -> bytes:
     frame_size = CHANNELS * 4  # float32 interleaved PCM
     frames = min(len(decoded.stdout) // frame_size, SAMPLE_RATE * MAX_SECONDS)
     pcm = decoded.stdout[: frames * frame_size]
-    fade_frames = max(1, min(SAMPLE_RATE // 2, frames // 2))
-    fade = f"afade=t=out:ss={frames - fade_frames}:ns={max(1, fade_frames - 1)}"
-    stats = _measure(pcm, _FLOAT_PCM, fade)
+    stats = _measure(pcm, _FLOAT_PCM)
 
-    filters = fade
     if math.isfinite(stats["input_i"]):
         normalization = ":".join(
             (
@@ -129,7 +126,7 @@ def prepare_jingle(audio: bytes) -> bytes:
                 "linear=true",
             )
         )
-        filters = f"{fade},{normalization}"
+        filters = f"{normalization}"
     normalized = _filter_pcm(pcm, _FLOAT_PCM, filters, *_INT_PCM)
     normalized = normalized[: frames * CHANNELS * 2]
 

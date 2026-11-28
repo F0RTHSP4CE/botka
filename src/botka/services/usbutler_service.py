@@ -60,11 +60,9 @@ class UsbutlerService:
     ) -> Jingle:
         path = f"/users/{user_id}/jingles"
         if slot is None:
-            response = await self._request("POST", f"{path}?fade=false", content=wav)
+            response = await self._request("POST", f"{path}", content=wav)
         else:
-            response = await self._request(
-                "PUT", f"{path}/{slot}?fade=false", content=wav
-            )
+            response = await self._request("PUT", f"{path}/{slot}", content=wav)
         return Jingle.model_validate_json(response.raise_for_status().content)
 
     async def get_jingle(self, user_id: int, slot: int) -> bytes:
