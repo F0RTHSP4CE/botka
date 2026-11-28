@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 from aiogram import Bot, Dispatcher
-from aiogram.methods import SendDocument, SendMessage
+from aiogram.methods import AnswerCallbackQuery, EditMessageText, SendDocument
 from dishka.integrations.aiogram import setup_dishka
 
 from botka.di.container import build_container
@@ -12,10 +12,11 @@ from botka.handlers.doors.jingles import UPLOAD_LIMIT, router
 from botka.handlers.help.commands import get_bot_commands
 
 
-async def test_jingle_commands_use_the_senders_usbutler_account(settings, monkeypatch):
+async def test_jingle_buttons_manage_the_senders_slots(settings, monkeypatch):
     settings.usbutler_base_url = "http://usbutler.test/"
     settings.usbutler_token = "test-key"
     requests = []
+    slots = {2: {"slot": 2, "duration_seconds": 1.5}}
     audio = b"source audio"
     wav = b"normalized WAV"
 
@@ -28,21 +29,23 @@ async def test_jingle_commands_use_the_senders_usbutler_account(settings, monkey
         if path == "/api/users/by-username/1001":
             return httpx.Response(404)
 
-        assert path in ("/api/users/42/jingles", "/api/users/42/jingles/2")
-        if request.method in ("POST", "PUT"):
+        assert path.startswith("/api/users/42/jingles")
+        operation = request.method
+        slot = int(path[-1]) if path[-1].isdigit() else None
+        if operation in ("POST", "PUT"):
             assert request.headers["Content-Type"] == "application/octet-stream"
             assert request.content == audio
-            return httpx.Response(
-                201 if request.method == "POST" else 200,
-                json={"slot": 2, "duration_seconds": 10},
-            )
-        if request.method == "DELETE":
+            slot = 1 if slot is None else slot
+            slots[slot] = {"slot": slot, "duration_seconds": 10}
+            return httpx.Response(201 if operation == "POST" else 200, json=slots[slot])
+        if slot is None:
+            return httpx.Response(200, json=list(slots.values()))
+        if slot not in slots:
+            return httpx.Response(404)
+        if operation == "DELETE":
+            del slots[slot]
             return httpx.Response(204)
-        if path.endswith("/2"):
-            return httpx.Response(
-                200, content=wav, headers={"Content-Type": "audio/wav"}
-            )
-        return httpx.Response(200, json=[{"slot": 2, "duration_seconds": 1.5}])
+        return httpx.Response(200, content=wav, headers={"Content-Type": "audio/wav"})
 
     monkeypatch.setattr(
         "botka.services.usbutler_service.httpx.AsyncClient",
@@ -54,13 +57,11 @@ async def test_jingle_commands_use_the_senders_usbutler_account(settings, monkey
     container = build_container(settings)
     setup_dishka(container, dispatcher)
 
-    chat = {"id": 1001, "type": "private"}
-    sender = {"id": 1001, "is_bot": False, "first_name": "Alice", "username": "Alice"}
-    audio_file = {
-        "file_id": "audio",
-        "file_unique_id": "audio",
-        "file_size": len(audio),
-    }
+    private = {"id": 1001, "type": "private"}
+    group = {"id": -1001002, "type": "supergroup"}
+    alice = {"id": 1001, "is_bot": False, "first_name": "Alice", "username": "Alice"}
+    other_user = {"id": 1002, "is_bot": False, "first_name": "Other"}
+    audio_file = {"file_id": "clip", "file_unique_id": "clip", "file_size": len(audio)}
     sequence = count(1)
 
     async def download(_file, *, destination):
@@ -68,77 +69,126 @@ async def test_jingle_commands_use_the_senders_usbutler_account(settings, monkey
 
     try:
         async with Bot("123:fake-token") as bot:
-            send = AsyncMock()
-            monkeypatch.setattr(bot.session, "make_request", send)
+            telegram = AsyncMock()
+            monkeypatch.setattr(bot.session, "make_request", telegram)
             monkeypatch.setattr(bot, "download", AsyncMock(side_effect=download))
 
-            async def dispatch(**fields) -> SendDocument | SendMessage:
-                send.reset_mock()
-                message_id = next(sequence)
-                message = {
-                    "message_id": message_id,
-                    "date": 0,
-                    "chat": chat,
-                    "from": sender,
-                }
+            async def dispatch(**update):
+                telegram.reset_mock()
                 await dispatcher.feed_raw_update(
-                    bot, {"update_id": message_id, "message": message | fields}
+                    bot, {"update_id": next(sequence), **update}
                 )
-                return send.await_args.args[1]
+                return [call.args[1] for call in telegram.await_args_list]
+
+            async def send(*, chat=private, sender=alice, **fields):
+                return await dispatch(
+                    message={
+                        "message_id": next(sequence),
+                        "date": 1,
+                        "chat": chat,
+                        "from": sender,
+                        **fields,
+                    }
+                )
+
+            def menu_message(menu, chat, menu_id):
+                return {
+                    "message_id": menu_id,
+                    "date": 1,
+                    "chat": chat,
+                    "from": {"id": bot.id, "first_name": "Botka", "is_bot": True},
+                    "text": menu.text,
+                }
+
+            async def tap(menu, label, *, chat=private, menu_id=100, sender=alice):
+                button = next(
+                    button
+                    for row in menu.reply_markup.inline_keyboard
+                    for button in row
+                    if button.text == label
+                )
+                return await dispatch(
+                    callback_query={
+                        "id": str(next(sequence)),
+                        "from": sender,
+                        "chat_instance": "test",
+                        "message": menu_message(menu, chat, menu_id),
+                        "data": button.callback_data,
+                    }
+                )
 
             assert any(command.command == "jingle" for command in get_bot_commands())
-            reply = await dispatch(text="/jingle")
-            assert "1. Empty\n2. 1.5 seconds\n3. Empty" in reply.text
+            [menu] = await send(text="/jingle")
+            assert "1. Empty\n2. 1.5 seconds\n3. Empty" in menu.text
+            assert await send(document=audio_file) == []
 
-            reply = await dispatch(caption="/jingle add", document=audio_file)
-            assert "Saved a 10-second jingle in slot 2." == reply.text
-            reply = await dispatch(
-                text="/jingle replace 2",
-                reply_to_message={
-                    "message_id": 1,
-                    "date": 0,
-                    "chat": chat,
-                    "voice": {**audio_file, "duration": 1},
-                },
+            _, prompt = await tap(menu, "Add jingle")
+            assert isinstance(prompt, EditMessageText)
+            assert "Send an audio file or voice message" in prompt.text
+            [menu] = await send(document=audio_file)
+            assert menu.message_id == 100
+            assert "Saved a 10-second jingle in slot 1." in menu.text
+            assert ("POST", "/api/users/42/jingles") in requests
+
+            [group_menu] = await send(text="/jingle", chat=group)
+            request_count = len(requests)
+            [denied] = await tap(group_menu, "Delete 2", chat=group, sender=other_user)
+            assert isinstance(denied, AnswerCallbackQuery)
+            assert denied.show_alert
+            assert len(requests) == request_count
+
+            _, prompt = await tap(group_menu, "Replace 2", chat=group, menu_id=200)
+            assert "Reply to this message" in prompt.text
+            assert await send(chat=group, document=audio_file) == []
+            assert await send(document=audio_file) == []
+            reply = menu_message(prompt, group, 200)
+            assert (
+                await send(
+                    chat=group,
+                    sender=other_user,
+                    document=audio_file,
+                    reply_to_message=reply,
+                )
+                == []
             )
-            assert "Saved a 10-second jingle in slot 2." == reply.text
+            [group_menu] = await send(
+                chat=group, voice={**audio_file, "duration": 1}, reply_to_message=reply
+            )
+            assert group_menu.message_id == 200
+            assert "Saved a 10-second jingle in slot 2." in group_menu.text
+            assert ("PUT", "/api/users/42/jingles/2") in requests
 
-            reply = await dispatch(text="/jingle preview 2")
-            assert isinstance(reply, SendDocument)
-            assert reply.document.filename == "jingle-2.wav"
-            assert reply.document.data == wav
+            _, preview = await tap(group_menu, "Preview 2", chat=group, menu_id=200)
+            assert isinstance(preview, SendDocument)
+            assert preview.document.filename == "jingle-2.wav"
+            assert preview.document.data == wav
 
-            reply = await dispatch(text="/jingle delete 2")
-            assert "Deleted the jingle in slot 2." == reply.text
-            assert requests == [
+            _, group_menu = await tap(group_menu, "Delete 2", chat=group, menu_id=200)
+            assert "2. Empty" in group_menu.text
+            assert "Deleted the jingle in slot 2." in group_menu.text
+            assert ("DELETE", "/api/users/42/jingles/2") in requests
+
+            _, prompt = await tap(menu, "Upload to 3")
+            with monkeypatch.context() as patch:
+                patch.setattr("botka.handlers.doors.jingles.MAX_UPLOAD_BYTES", 1)
+                [rejected] = await send(document={**audio_file, "file_size": None})
+            assert rejected.text == UPLOAD_LIMIT
+            _, menu = await tap(prompt, "Cancel")
+            assert "3. Empty" in menu.text
+            assert await send(document=audio_file) == []
+            assert ("PUT", "/api/users/42/jingles/3") not in requests
+
+            request_count = len(requests)
+            [menu] = await send(caption="/jingle add", document=audio_file)
+            assert "Your door jingles" in menu.text
+            assert requests[request_count:] == [
                 ("GET", "/api/users/by-username/Alice"),
                 ("GET", "/api/users/42/jingles"),
-                ("GET", "/api/users/by-username/Alice"),
-                ("POST", "/api/users/42/jingles"),
-                ("GET", "/api/users/by-username/Alice"),
-                ("PUT", "/api/users/42/jingles/2"),
-                ("GET", "/api/users/by-username/Alice"),
-                ("GET", "/api/users/42/jingles/2"),
-                ("GET", "/api/users/by-username/Alice"),
-                ("DELETE", "/api/users/42/jingles/2"),
             ]
 
-            requests.clear()
-            reply = await dispatch(text="/jingle delete 2 @another_user")
-            assert "Use /jingle to list your slots." in reply.text
-            assert not requests
-
-            sender.pop("username")
-            reply = await dispatch(text="/jingle delete 2")
-            assert "matching your Telegram account" in reply.text
-            assert requests == [("GET", "/api/users/by-username/1001")]
-
-            sender["username"] = "Alice"
-            monkeypatch.setattr("botka.handlers.doors.jingles.MAX_UPLOAD_BYTES", 1)
-            reply = await dispatch(
-                caption="/jingle add", document={**audio_file, "file_size": None}
-            )
-            assert reply.text == UPLOAD_LIMIT
-            assert requests[-1] == ("GET", "/api/users/by-username/Alice")
+            sender = {key: value for key, value in alice.items() if key != "username"}
+            [missing] = await send(text="/jingle", sender=sender)
+            assert "matching your Telegram account" in missing.text
+            assert requests[-1] == ("GET", "/api/users/by-username/1001")
     finally:
         await container.close()

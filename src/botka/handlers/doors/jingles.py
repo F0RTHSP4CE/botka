@@ -1,20 +1,36 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from http import HTTPStatus
 from io import BytesIO
+from typing import Literal
 
 import httpx
-from aiogram import Bot, Router
-from aiogram.exceptions import TelegramAPIError
-from aiogram.filters import Command, CommandObject
-from aiogram.types import Audio, BufferedInputFile, Document, Message, Voice
+from aiogram import Bot, F, Router
+from aiogram.dispatcher.event.bases import SkipHandler
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.filters import Command
+from aiogram.filters.callback_data import CallbackData
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.storage.memory import SimpleEventIsolation
+from aiogram.types import (
+    Audio,
+    BufferedInputFile,
+    CallbackQuery,
+    Document,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    User,
+    Voice,
+)
 from aiohttp import ClientError
 from dishka.integrations.aiogram import FromDishka, inject
 from pydantic import ValidationError
 
 from botka.handlers.doors.utils import usbutler_username
-from botka.services.usbutler_service import UsbutlerService
+from botka.services.usbutler_service import Jingle, UsbutlerService
 
 router = Router(name=__name__)
 logger = logging.getLogger(__name__)
@@ -22,14 +38,70 @@ logger = logging.getLogger(__name__)
 MAX_UPLOAD_BYTES = 10_000_000  # USButler's upload limit.
 UPLOAD_LIMIT = "Jingle files must be 10 MB or smaller."
 UPLOAD_FORMAT = "Use an audio-only WAV, MP3, or Ogg file (up to 10 MB)."
-USAGE = (
-    "Use /jingle to list your slots.\n"
-    "Send a file with /jingle add in its caption, or reply to audio with that command.\n"
-    "Use /jingle replace 2 the same way to choose a slot.\n"
-    "Use /jingle preview 2 or /jingle delete 2 for a saved clip.\n\n"
-    "Slots are numbered 1 to 3. Adding to a full set replaces the oldest clip. "
-    "USButler keeps the first 10 seconds."
-)
+SLOTS = (1, 2, 3)
+_upload_events = SimpleEventIsolation()
+
+
+class JingleAction(CallbackData, prefix="jingle"):
+    owner_id: int
+    action: Literal["menu", "add", "replace", "preview", "delete", "cancel"]
+    slot: int = 0
+
+
+def _button(
+    text: str, owner_id: int, action: str, slot: int = 0
+) -> InlineKeyboardButton:
+    return InlineKeyboardButton(
+        text=text,
+        callback_data=JingleAction(owner_id=owner_id, action=action, slot=slot).pack(),
+    )
+
+
+def _menu(
+    owner_id: int, clips: list[Jingle], notice: str = ""
+) -> tuple[str, InlineKeyboardMarkup]:
+    slots = {clip.slot: clip for clip in clips}
+    lines = ["Your door jingles"]
+    rows = [[_button("Add jingle", owner_id, "add")]]
+    for slot in SLOTS:
+        clip = slots.get(slot)
+        if clip is None:
+            lines.append(f"{slot}. Empty")
+            rows.append([_button(f"Upload to {slot}", owner_id, "replace", slot)])
+        else:
+            lines.append(f"{slot}. {clip.duration_seconds:g} seconds")
+            rows.append(
+                [
+                    _button(f"Preview {slot}", owner_id, "preview", slot),
+                    _button(f"Replace {slot}", owner_id, "replace", slot),
+                    _button(f"Delete {slot}", owner_id, "delete", slot),
+                ]
+            )
+    if len(slots) == len(SLOTS):
+        lines.extend(("", "Adding a jingle replaces the oldest clip."))
+    if notice:
+        lines.extend(("", notice))
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _upload_context(state: FSMContext, message: Message) -> FSMContext:
+    key = replace(state.key, destiny="jingle", thread_id=message.message_thread_id)
+    return FSMContext(storage=state.storage, key=key)
+
+
+def _matches_prompt(message: Message, upload: dict) -> bool:
+    if message.sender_chat is not None or "message_id" not in upload:
+        return False
+    if message.reply_to_message is not None:
+        return message.reply_to_message.message_id == upload["message_id"]
+    return message.chat.type == "private"
+
+
+async def _awaiting_upload(message: Message, state: FSMContext | None = None) -> bool:
+    if state is None or message.from_user is None or message.sender_chat is not None:
+        return False
+    upload = await _upload_context(state, message).get_data()
+    return _matches_prompt(message, upload)
 
 
 class _UploadBuffer(BytesIO):
@@ -69,101 +141,255 @@ async def _download_upload(
     return audio
 
 
-@router.message(Command("jingle"))
-@inject
-async def jingle_handler(
-    message: Message,
-    command: CommandObject,
-    bot: Bot,
-    usbutler_service: FromDishka[UsbutlerService],
-) -> None:
-    if message.from_user is None or message.sender_chat is not None:
-        await message.reply("Send /jingle from your personal Telegram account.")
-        return
-    if not usbutler_service.is_configured:
-        await message.reply("USButler is not configured.")
-        return
+class _AccountUnavailable(Exception):
+    pass
 
-    parts = (command.args or "").lower().split()
-    match parts:
-        case [] | ["list"]:
-            action, slot = "list", None
-        case ["add"]:
-            action, slot = "add", None
-        case ["replace" | "preview" | "delete" as action, "1" | "2" | "3" as position]:
-            slot = int(position)
-        case _:
-            await message.reply(USAGE)
-            return
 
-    attachment = None
-    if action in ("add", "replace"):
-        attachment = _audio_attachment(message)
-        if attachment is None and message.reply_to_message is not None:
-            attachment = _audio_attachment(message.reply_to_message)
-        if attachment is None:
-            await message.reply(
-                "Put the command in the file caption or reply to an audio message. "
-                + UPLOAD_FORMAT
-            )
-            return
+_USBUTLER_ERRORS = (httpx.HTTPError, ValidationError, _AccountUnavailable)
 
-    try:
-        user_id = await usbutler_service.get_user_id(
-            usbutler_username(message.from_user)
+
+async def _account_id(service: UsbutlerService, user: User) -> int:
+    if not service.is_configured:
+        raise _AccountUnavailable("USButler is not configured.")
+    user_id = await service.get_user_id(usbutler_username(user))
+    if user_id is None:
+        raise _AccountUnavailable(
+            "USButler couldn’t find a user matching your Telegram account."
         )
-        if user_id is None:
-            await message.reply(
-                "USButler couldn’t find a user matching your Telegram account."
-            )
-            return
+    return user_id
 
-        if attachment is not None:
-            audio = await _download_upload(bot, message, attachment)
-            if audio is not None:
-                clip = await usbutler_service.upload_jingle(user_id, audio, slot=slot)
-                await message.reply(
-                    f"Saved a {clip.duration_seconds:g}-second jingle in slot {clip.slot}."
-                )
-        elif slot is None:
-            clips = {
-                clip.slot: clip for clip in await usbutler_service.list_jingles(user_id)
-            }
-            slots = [
-                f"{number}. {clips[number].duration_seconds:g} seconds"
-                if number in clips
-                else f"{number}. Empty"
-                for number in (1, 2, 3)
-            ]
-            await message.reply(
-                "Your door jingles\n" + "\n".join(slots) + "\n\n" + USAGE
-            )
-        elif action == "preview":
-            wav = await usbutler_service.get_jingle(user_id, slot)
-            await message.reply_document(
-                BufferedInputFile(wav, filename=f"jingle-{slot}.wav")
-            )
-        else:
-            await usbutler_service.delete_jingle(user_id, slot)
-            await message.reply(f"Deleted the jingle in slot {slot}.")
-    except httpx.HTTPStatusError as exc:
+
+def _error_text(exc: Exception) -> str:
+    if isinstance(exc, _AccountUnavailable):
+        return str(exc)
+    if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code
-        if status == HTTPStatus.NOT_FOUND and action in ("preview", "delete"):
-            await message.reply(f"Slot {slot} is empty.")
-        elif status == HTTPStatus.REQUEST_ENTITY_TOO_LARGE:
-            await message.reply(UPLOAD_LIMIT)
-        elif status in (
+        if status == HTTPStatus.REQUEST_ENTITY_TOO_LARGE:
+            return UPLOAD_LIMIT
+        if status in (
             HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
             HTTPStatus.UNPROCESSABLE_ENTITY,
         ):
-            await message.reply(UPLOAD_FORMAT)
-        else:
-            logger.warning("USButler jingle %s returned HTTP %d", action, status)
-            await message.reply(
-                "USButler couldn’t complete your jingle request. Try again later."
+            return UPLOAD_FORMAT
+        logger.warning("USButler jingle request returned HTTP %d", status)
+    else:
+        logger.warning("USButler jingle request failed: %s", type(exc).__name__)
+    return (
+        "USButler couldn’t confirm the request. Check your slots before trying again."
+    )
+
+
+async def _edit_menu(
+    bot: Bot,
+    message: Message,
+    menu_id: int,
+    text: str,
+    keyboard: InlineKeyboardMarkup,
+) -> int:
+    try:
+        await bot.edit_message_text(
+            chat_id=message.chat.id,
+            message_id=menu_id,
+            text=text,
+            reply_markup=keyboard,
+        )
+    except TelegramBadRequest as exc:
+        reason = str(exc).lower()
+        if "message is not modified" in reason:
+            return menu_id
+        if (
+            "message to edit not found" not in reason
+            and "message can't be edited" not in reason
+        ):
+            raise
+        sent = await message.reply(text, reply_markup=keyboard)
+        return sent.message_id
+    return menu_id
+
+
+async def _refresh_menu(
+    bot: Bot,
+    message: Message,
+    menu_id: int,
+    service: UsbutlerService,
+    user: User,
+    notice: str = "",
+    *,
+    user_id: int | None = None,
+) -> None:
+    try:
+        if user_id is None:
+            user_id = await _account_id(service, user)
+        text, keyboard = _menu(user.id, await service.list_jingles(user_id), notice)
+    except _USBUTLER_ERRORS as exc:
+        text = "\n\n".join(filter(None, (notice, _error_text(exc))))
+        keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[[_button("View slots", user.id, "menu")]]
+        )
+    await _edit_menu(bot, message, menu_id, text, keyboard)
+
+
+@router.message(Command("jingle"))
+@inject
+async def jingle_handler(
+    message: Message, state: FSMContext, usbutler_service: FromDishka[UsbutlerService]
+) -> None:
+    user = message.from_user
+    if user is None or message.sender_chat is not None:
+        await message.reply("Send /jingle from your personal Telegram account.")
+        return
+    session = _upload_context(state, message)
+    async with _upload_events.lock(session.key):
+        await session.clear()
+        try:
+            user_id = await _account_id(usbutler_service, user)
+            text, keyboard = _menu(
+                user.id, await usbutler_service.list_jingles(user_id)
             )
-    except (httpx.RequestError, ValidationError) as exc:
-        logger.warning("USButler jingle %s failed: %s", action, type(exc).__name__)
-        await message.reply(
-            "USButler couldn’t confirm the request. Use /jingle to check your slots."
+        except _USBUTLER_ERRORS as exc:
+            await message.reply(_error_text(exc))
+            return
+        await message.reply(text, reply_markup=keyboard)
+
+
+@router.callback_query(JingleAction.filter())
+@inject
+async def jingle_action_handler(
+    callback: CallbackQuery,
+    callback_data: JingleAction,
+    bot: Bot,
+    state: FSMContext,
+    usbutler_service: FromDishka[UsbutlerService],
+) -> None:
+    message = callback.message
+    user = callback.from_user
+    if user.id != callback_data.owner_id:
+        await callback.answer("Open /jingle to manage your own clips.", show_alert=True)
+        return
+    if not isinstance(message, Message):
+        await callback.answer("Open /jingle again to view your slots.", show_alert=True)
+        return
+    action = callback_data.action
+    slot = callback_data.slot
+    if action in ("replace", "preview", "delete") and slot not in SLOTS:
+        await callback.answer("Choose a slot from 1 to 3.", show_alert=True)
+        return
+    await callback.answer()
+
+    session = _upload_context(state, message)
+    async with _upload_events.lock(session.key):
+        if action in ("add", "replace"):
+            target_slot = slot if action == "replace" else None
+            target = f"Upload to slot {slot}" if target_slot else "Add a jingle"
+            instruction = (
+                "Send an audio file or voice message."
+                if message.chat.type == "private"
+                else "Reply to this message with an audio file or voice message."
+            )
+            text = f"{target}\n\n{instruction}\n{UPLOAD_FORMAT} The first 10 seconds are kept."
+            if action == "add":
+                text += (
+                    "\n\nIf all three slots are full, this replaces the oldest clip."
+                )
+            keyboard = InlineKeyboardMarkup(
+                inline_keyboard=[[_button("Cancel", user.id, "cancel")]]
+            )
+            prompt_id = await _edit_menu(
+                bot, message, message.message_id, text, keyboard
+            )
+            await session.set_data({"message_id": prompt_id, "slot": target_slot})
+            return
+
+        if action == "cancel":
+            upload = await session.get_data()
+            if upload.get("message_id") == message.message_id:
+                await session.clear()
+        if action in ("menu", "cancel"):
+            await _refresh_menu(
+                bot, message, message.message_id, usbutler_service, user
+            )
+            return
+
+        notice = ""
+        try:
+            user_id = await _account_id(usbutler_service, user)
+            if action == "preview":
+                wav = await usbutler_service.get_jingle(user_id, slot)
+                await message.reply_document(
+                    BufferedInputFile(wav, filename=f"jingle-{slot}.wav")
+                )
+                return
+            if action == "delete":
+                await usbutler_service.delete_jingle(user_id, slot)
+                notice = f"Deleted the jingle in slot {slot}."
+        except _USBUTLER_ERRORS as exc:
+            if (
+                isinstance(exc, httpx.HTTPStatusError)
+                and exc.response.status_code == HTTPStatus.NOT_FOUND
+                and action in ("preview", "delete")
+            ):
+                notice = f"Slot {slot} is empty."
+            else:
+                await message.reply(_error_text(exc))
+                return
+
+        await _refresh_menu(
+            bot,
+            message,
+            message.message_id,
+            usbutler_service,
+            user,
+            notice,
+            user_id=user_id,
+        )
+
+
+@router.message(F.audio | F.voice | F.document, _awaiting_upload)
+@inject
+async def jingle_upload_handler(
+    message: Message,
+    bot: Bot,
+    state: FSMContext,
+    usbutler_service: FromDishka[UsbutlerService],
+) -> None:
+    session = _upload_context(state, message)
+    async with _upload_events.lock(session.key):
+        upload = await session.get_data()
+        user = message.from_user
+        attachment = _audio_attachment(message)
+        if user is None or attachment is None or not _matches_prompt(message, upload):
+            raise SkipHandler
+        audio = await _download_upload(bot, message, attachment)
+        if audio is None:
+            return
+
+        try:
+            user_id = await _account_id(usbutler_service, user)
+        except _USBUTLER_ERRORS as exc:
+            await message.reply(_error_text(exc))
+            return
+
+        try:
+            clip = await usbutler_service.upload_jingle(
+                user_id, audio, slot=upload["slot"]
+            )
+        except _USBUTLER_ERRORS as exc:
+            notice = _error_text(exc)
+            if notice in (UPLOAD_FORMAT, UPLOAD_LIMIT):
+                await message.reply(notice)
+                return
+        else:
+            notice = (
+                f"Saved a {clip.duration_seconds:g}-second jingle in slot {clip.slot}."
+            )
+
+        await session.clear()
+        await _refresh_menu(
+            bot,
+            message,
+            upload["message_id"],
+            usbutler_service,
+            user,
+            notice,
+            user_id=user_id,
         )
