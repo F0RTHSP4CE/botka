@@ -1,3 +1,3 @@
-from . import callbacks, commands
+from . import callbacks, commands, jingles
 
-__all__ = ["callbacks", "commands"]
+__all__ = ["callbacks", "commands", "jingles"]

@@ -97,6 +97,7 @@ async def _run() -> None:
     dp.include_router(refinance.callbacks.router)
     dp.include_router(refinance_menu.router)
     dp.include_router(doors.commands.router)
+    dp.include_router(doors.jingles.router)
     dp.include_router(fridge.commands.router)
     dp.include_router(mac_tracker.commands.router)
     dp.include_router(mac_tracker.callbacks.router)

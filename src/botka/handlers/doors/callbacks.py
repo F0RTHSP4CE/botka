@@ -6,7 +6,7 @@ from aiogram.types import CallbackQuery
 from dishka.integrations.aiogram import FromDishka, inject
 
 from botka.db.models import User, UserTier
-from botka.handlers.doors.utils import DOOR_LABELS, DOOR_MAIN_ID
+from botka.handlers.doors.utils import DOOR_LABELS, DOOR_MAIN_ID, usbutler_username
 from botka.services.usbutler_service import UsbutlerService
 
 router = Router(name=__name__)
@@ -58,8 +58,9 @@ async def open_door_callback(
             await callback.message.edit_reply_markup(reply_markup=None)
         except TelegramBadRequest:
             return
-    on_behalf_of = callback.from_user.username or str(callback.from_user.id)
-    opened = await usbutler_service.open_door(door_id, on_behalf_of)
+    opened = await usbutler_service.open_door(
+        door_id, usbutler_username(callback.from_user)
+    )
     if opened:
         text = f"✅ {label.capitalize()} opened."
     else:
