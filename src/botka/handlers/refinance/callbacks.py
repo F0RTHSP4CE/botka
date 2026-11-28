@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import html
+import logging
+from dataclasses import replace
 from decimal import Decimal
 from weakref import WeakValueDictionary
 
@@ -47,13 +49,26 @@ from botka.handlers.refinance.invoice_ui import (
 from botka.services.refinance_client import RefinanceClient
 
 router = Router(name=__name__)
+logger = logging.getLogger(__name__)
 _deposit_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
 async def _show_stripe_cards(
-    callback: CallbackQuery, refinance: RefinanceClient, deposit: dict
-) -> None:
+    callback: CallbackQuery,
+    refinance: RefinanceClient,
+    deposit: dict,
+    state: FSMContext,
+) -> bool:
     cards = await refinance.get_stripe_cards(deposit["entity_id"])
+    if not deposit.get("setup_url"):
+        try:
+            setup = await refinance.create_stripe_setup(deposit["entity_id"])
+            if not setup.get("checkout_session_url"):
+                raise ValueError("Stripe did not provide a card setup link")
+            deposit["setup_session_id"] = setup["checkout_session_id"]
+            deposit["setup_url"] = setup["checkout_session_url"]
+        except Exception:
+            logger.exception("Could not create Stripe card setup session")
     token = deposit["token"]
     rows = []
     for card in cards:
@@ -68,17 +83,71 @@ async def _show_stripe_cards(
                 )
             ]
         )
-    rows.append(
-        [
-            InlineKeyboardButton(
-                text="➕ Add a new card", callback_data=f"rf_pay:{token}:add"
-            )
-        ]
+    if deposit.get("setup_url"):
+        rows.append(
+            [InlineKeyboardButton(text="➕ Add a new card", url=deposit["setup_url"])]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🔄 I've added my card",
+                    callback_data=f"rf_pay:{token}:refresh",
+                )
+            ]
+        )
+    else:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🔄 Retry adding a card",
+                    callback_data=f"rf_pay:{token}:stripe",
+                )
+            ]
+        )
+    text = (
+        f"Choose a card to charge <b>{html.escape(deposit['amount'])} {html.escape(deposit['currency'])}</b>. "
+        "Tapping a card confirms the charge. "
+        + (
+            "After adding a card, tap ‘I've added my card’."
+            if deposit.get("setup_url")
+            else "Card setup is unavailable; try again."
+        )
     )
+    keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
+    if callback.message.chat.type == "private":
+        await state.update_data(deposit=deposit)
+        await callback.message.edit_text(text, reply_markup=keyboard)
+        return True
+
+    private_state = FSMContext(
+        state.storage,
+        replace(
+            state.key,
+            chat_id=deposit["owner"],
+            user_id=deposit["owner"],
+            thread_id=None,
+        ),
+    )
+    previous_data = await private_state.get_data()
+    previous_state = await private_state.get_state()
+    await private_state.update_data(deposit=deposit)
+    await private_state.set_state(None)
+    try:
+        await callback.message.bot.send_message(
+            chat_id=deposit["owner"], text=text, reply_markup=keyboard
+        )
+    except Exception:
+        await private_state.set_data(previous_data)
+        await private_state.set_state(previous_state)
+        await callback.answer(
+            "Open a private chat with the bot first, then try again.", show_alert=True
+        )
+        return False
+    await state.update_data(deposit=None)
     await callback.message.edit_text(
-        f"Choose a card to charge <b>{html.escape(deposit['amount'])} {html.escape(deposit['currency'])}</b>. Tapping a card confirms the charge.",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        "💳 Card selection sent to your private messages.", reply_markup=None
     )
+    return True
 
 
 @router.callback_query(F.data.startswith("rf_pay:"))
@@ -118,49 +187,9 @@ async def _deposit_payment(
         return
     action = parts[2]
     try:
-        if action == "stripe":
-            await _show_stripe_cards(callback, refinance, deposit)
-        elif action == "add":
-            setup = await refinance.create_stripe_setup(deposit["entity_id"])
-            url = setup.get("checkout_session_url")
-            if not url:
-                raise ValueError("Stripe did not provide a card setup link")
-            setup_button = InlineKeyboardButton(text="➕ Add card with Stripe", url=url)
-            if callback.message.chat.type != "private":
-                try:
-                    await callback.message.bot.send_message(
-                        chat_id=deposit["owner"],
-                        text="Add your card with Stripe, then return to the deposit message.",
-                        reply_markup=InlineKeyboardMarkup(
-                            inline_keyboard=[[setup_button]]
-                        ),
-                    )
-                except Exception:
-                    await callback.answer(
-                        "Open a private chat with the bot first, then try again.",
-                        show_alert=True,
-                    )
-                    return
-            deposit["setup_session_id"] = setup["checkout_session_id"]
-            await state.update_data(deposit=deposit)
-            rows = [] if callback.message.chat.type != "private" else [[setup_button]]
-            rows.append(
-                [
-                    InlineKeyboardButton(
-                        text="🔄 I've added my card",
-                        callback_data=f"rf_pay:{parts[1]}:refresh",
-                    )
-                ]
-            )
-            await callback.message.edit_text(
-                (
-                    "Card setup link sent privately. "
-                    if callback.message.chat.type != "private"
-                    else ""
-                )
-                + "Add your card with Stripe, then return here and tap ‘I've added my card’.",
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
-            )
+        if action in ("stripe", "add"):
+            if not await _show_stripe_cards(callback, refinance, deposit, state):
+                return
         elif action == "refresh":
             session_id = deposit.get("setup_session_id")
             if not session_id or not await refinance.sync_stripe_setup(
@@ -170,7 +199,10 @@ async def _deposit_payment(
                     "Card setup is not complete yet.", show_alert=True
                 )
                 return
-            await _show_stripe_cards(callback, refinance, deposit)
+            deposit.pop("setup_session_id", None)
+            deposit.pop("setup_url", None)
+            if not await _show_stripe_cards(callback, refinance, deposit, state):
+                return
         elif action in ("keepz", "card"):
             if action == "card":
                 if len(parts) != 4 or not parts[3].isdigit():
