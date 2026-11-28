@@ -133,29 +133,23 @@ def _audio_attachment(message: Message) -> Audio | Voice | Document | None:
 
 
 async def _download_upload(
-    bot: Bot, message: Message, attachment: Audio | Voice | Document
+    bot: Bot, message: Message, attachment: Audio | Voice | Document, status_id: int
 ) -> bytes | None:
-    if attachment.file_size is not None and attachment.file_size > MAX_UPLOAD_BYTES:
-        await message.reply(UPLOAD_LIMIT)
-        return None
-
     try:
         with _UploadBuffer() as buffer:
             await bot.download(attachment, destination=buffer)
             audio = buffer.getvalue()
     except OverflowError:
-        await message.reply(UPLOAD_LIMIT)
-        return None
+        error = UPLOAD_LIMIT
     except (TelegramAPIError, ClientError, TimeoutError):
-        await message.reply(
-            "Telegram couldn’t deliver that audio file. Try sending it again."
-        )
-        return None
+        error = "Telegram couldn’t deliver that audio file. Try sending it again."
+    else:
+        if audio:
+            return audio
+        error = "The audio file was empty."
 
-    if not audio:
-        await message.reply("The audio file was empty.")
-        return None
-    return audio
+    await _edit_jingle_message(bot, message, status_id, error)
+    return None
 
 
 class _AccountUnavailable(Exception):
@@ -196,24 +190,24 @@ def _error_text(exc: Exception) -> str:
     )
 
 
-async def _edit_menu(
+async def _edit_jingle_message(
     bot: Bot,
     message: Message,
-    menu_id: int,
+    message_id: int,
     text: str,
-    keyboard: InlineKeyboardMarkup,
+    keyboard: InlineKeyboardMarkup | None = None,
 ) -> int:
     try:
         await bot.edit_message_text(
             chat_id=message.chat.id,
-            message_id=menu_id,
+            message_id=message_id,
             text=text,
             reply_markup=keyboard,
         )
     except TelegramBadRequest as exc:
         reason = str(exc).lower()
         if "message is not modified" in reason:
-            return menu_id
+            return message_id
         if (
             "message to edit not found" not in reason
             and "message can't be edited" not in reason
@@ -221,7 +215,7 @@ async def _edit_menu(
             raise
         sent = await message.reply(text, reply_markup=keyboard)
         return sent.message_id
-    return menu_id
+    return message_id
 
 
 async def _refresh_menu(
@@ -243,7 +237,7 @@ async def _refresh_menu(
         keyboard = InlineKeyboardMarkup(
             inline_keyboard=[[_button("View slots", user.id, "menu")]]
         )
-    await _edit_menu(bot, message, menu_id, text, keyboard)
+    await _edit_jingle_message(bot, message, menu_id, text, keyboard)
 
 
 @router.message(Command("jingle"))
@@ -321,7 +315,7 @@ async def jingle_action_handler(
             keyboard = InlineKeyboardMarkup(
                 inline_keyboard=[[_button("Cancel", user.id, "cancel")]]
             )
-            prompt_id = await _edit_menu(
+            prompt_id = await _edit_jingle_message(
                 bot, message, message.message_id, text, keyboard
             )
             await session.set_data({"message_id": prompt_id, "slot": target_slot})
@@ -391,26 +385,37 @@ async def jingle_upload_handler(
             await session.clear()
             await message.reply(_ACCESS_DENIED)
             return
-        audio = await _download_upload(bot, message, attachment)
+        if attachment.file_size is not None and attachment.file_size > MAX_UPLOAD_BYTES:
+            await message.reply(UPLOAD_LIMIT)
+            return
+
+        status = await message.reply(
+            "⏳ Processing your jingle…", disable_notification=True
+        )
+        status_id = status.message_id
+        audio = await _download_upload(bot, message, attachment, status_id)
         if audio is None:
             return
 
         try:
             user_id = await _account_id(usbutler_service, user)
         except _USBUTLER_ERRORS as exc:
-            await message.reply(_error_text(exc))
+            await _edit_jingle_message(bot, message, status_id, _error_text(exc))
             return
 
         try:
             async with _audio_slots:
                 wav = await asyncio.to_thread(prepare_jingle, audio)
         except InvalidJingleAudio:
-            await message.reply(UPLOAD_FORMAT)
+            await _edit_jingle_message(bot, message, status_id, UPLOAD_FORMAT)
             return
         except JingleAudioUnavailable:
             logger.exception("Jingle audio processing failed")
-            await message.reply(
-                "Audio processing is temporarily unavailable. Try again later."
+            await _edit_jingle_message(
+                bot,
+                message,
+                status_id,
+                "Audio processing is temporarily unavailable. Try again later.",
             )
             return
 
@@ -421,7 +426,7 @@ async def jingle_upload_handler(
         except _USBUTLER_ERRORS as exc:
             notice = _error_text(exc)
             if notice in (UPLOAD_FORMAT, UPLOAD_LIMIT):
-                await message.reply(notice)
+                await _edit_jingle_message(bot, message, status_id, notice)
                 return
         else:
             notice = (
@@ -429,12 +434,12 @@ async def jingle_upload_handler(
             )
 
         await session.clear()
+        await _edit_jingle_message(bot, message, status_id, notice)
         await _refresh_menu(
             bot,
             message,
             upload["message_id"],
             usbutler_service,
             user,
-            notice,
             user_id=user_id,
         )

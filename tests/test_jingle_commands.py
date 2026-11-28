@@ -1,20 +1,27 @@
 from functools import partial
 from itertools import count
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from aiogram import Bot, Dispatcher
-from aiogram.methods import AnswerCallbackQuery, EditMessageText, SendDocument
+from aiogram.methods import (
+    AnswerCallbackQuery,
+    EditMessageText,
+    SendDocument,
+    SendMessage,
+)
 from dishka.integrations.aiogram import setup_dishka
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from botka.db.models import User, UserTier
 from botka.di.container import build_container
-from botka.handlers.doors.jingles import UPLOAD_LIMIT, router
+from botka.handlers.doors.jingles import UPLOAD_FORMAT, UPLOAD_LIMIT, router
 from botka.handlers.help.commands import get_bot_commands
 from botka.middlewares import UserSyncMiddleware
+from botka.services.jingle_audio import InvalidJingleAudio
 
 
 @pytest.mark.parametrize("tier", [UserTier.member, UserTier.resident])
@@ -84,6 +91,8 @@ async def test_jingle_buttons_manage_the_senders_slots(
     audio_file = {"file_id": "clip", "file_unique_id": "clip", "file_size": len(audio)}
     sequence = count(1)
     access_denied = "Only residents and members can manage door jingles."
+    processing = "⏳ Processing your jingle…"
+    status_id = 300
 
     async with sessions.begin() as session:
         session.add(
@@ -91,11 +100,13 @@ async def test_jingle_buttons_manage_the_senders_slots(
         )
 
     async def download(_file, *, destination):
+        status = telegram.await_args.args[1]
+        assert isinstance(status, SendMessage) and status.text == processing
         destination.write(audio)
 
     try:
         async with Bot("123:fake-token") as bot:
-            telegram = AsyncMock()
+            telegram = AsyncMock(return_value=SimpleNamespace(message_id=status_id))
             monkeypatch.setattr(bot.session, "make_request", telegram)
             monkeypatch.setattr(bot, "download", AsyncMock(side_effect=download))
 
@@ -154,9 +165,25 @@ async def test_jingle_buttons_manage_the_senders_slots(
             _, prompt = await tap(menu, "Add jingle")
             assert isinstance(prompt, EditMessageText)
             assert "Send an audio file or voice message" in prompt.text
-            [menu] = await send(document=audio_file)
+
+            def reject_audio(_audio):
+                raise InvalidJingleAudio
+
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    "botka.handlers.doors.jingles.prepare_jingle", reject_audio
+                )
+                status, rejected = await send(document=audio_file)
+            assert status.text == processing
+            assert rejected.message_id == status_id and rejected.text == UPLOAD_FORMAT
+            assert ("POST", "/api/users/42/jingles") not in requests
+
+            status, saved, menu = await send(document=audio_file)
+            assert status.text == processing and status.disable_notification
+            assert saved.message_id == status_id
+            assert saved.text == "Saved a 10-second jingle in slot 1."
             assert menu.message_id == 100
-            assert "Saved a 10-second jingle in slot 1." in menu.text
+            assert "1. 10 seconds" in menu.text
             assert ("POST", "/api/users/42/jingles") in requests
 
             [group_menu] = await send(text="/jingle", chat=group)
@@ -180,11 +207,14 @@ async def test_jingle_buttons_manage_the_senders_slots(
                 )
                 == []
             )
-            [group_menu] = await send(
+            status, saved, group_menu = await send(
                 chat=group, voice={**audio_file, "duration": 1}, reply_to_message=reply
             )
+            assert status.text == processing and status.chat_id == group["id"]
+            assert saved.message_id == status_id
+            assert saved.text == "Saved a 10-second jingle in slot 2."
             assert group_menu.message_id == 200
-            assert "Saved a 10-second jingle in slot 2." in group_menu.text
+            assert "2. 10 seconds" in group_menu.text
             assert ("PUT", "/api/users/42/jingles/2") in requests
 
             _, preview = await tap(group_menu, "Preview 2", chat=group, menu_id=200)
@@ -200,8 +230,11 @@ async def test_jingle_buttons_manage_the_senders_slots(
             _, prompt = await tap(menu, "Upload to 3")
             with monkeypatch.context() as patch:
                 patch.setattr("botka.handlers.doors.jingles.MAX_UPLOAD_BYTES", 1)
-                [rejected] = await send(document={**audio_file, "file_size": None})
-            assert rejected.text == UPLOAD_LIMIT
+                status, rejected = await send(
+                    document={**audio_file, "file_size": None}
+                )
+            assert status.text == processing
+            assert rejected.message_id == status_id and rejected.text == UPLOAD_LIMIT
             _, menu = await tap(prompt, "Cancel")
             assert "3. Empty" in menu.text
             assert await send(document=audio_file) == []
