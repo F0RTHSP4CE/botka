@@ -3,18 +3,27 @@ from itertools import count
 from unittest.mock import AsyncMock
 
 import httpx
+import pytest
 from aiogram import Bot, Dispatcher
 from aiogram.methods import AnswerCallbackQuery, EditMessageText, SendDocument
 from dishka.integrations.aiogram import setup_dishka
+from sqlalchemy import update
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from botka.db.models import User, UserTier
 from botka.di.container import build_container
 from botka.handlers.doors.jingles import UPLOAD_LIMIT, router
 from botka.handlers.help.commands import get_bot_commands
+from botka.middlewares import UserSyncMiddleware
 
 
-async def test_jingle_buttons_manage_the_senders_slots(settings, monkeypatch):
+@pytest.mark.parametrize("tier", [UserTier.member, UserTier.resident])
+async def test_jingle_buttons_manage_the_senders_slots(
+    settings, monkeypatch, engine, tier
+):
     settings.usbutler_base_url = "http://usbutler.test/"
     settings.usbutler_token = "test-key"
+    settings.bootstrap_resident_ids = []
     requests = []
     slots = {2: {"slot": 2, "duration_seconds": 1.5}}
     audio = b"source audio"
@@ -63,6 +72,10 @@ async def test_jingle_buttons_manage_the_senders_slots(settings, monkeypatch):
     dispatcher.include_router(router)
     container = build_container(settings)
     setup_dishka(container, dispatcher)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    user_sync = UserSyncMiddleware(sessions, settings)
+    dispatcher.message.middleware(user_sync)
+    dispatcher.callback_query.middleware(user_sync)
 
     private = {"id": 1001, "type": "private"}
     group = {"id": -1001002, "type": "supergroup"}
@@ -70,6 +83,12 @@ async def test_jingle_buttons_manage_the_senders_slots(settings, monkeypatch):
     other_user = {"id": 1002, "is_bot": False, "first_name": "Other"}
     audio_file = {"file_id": "clip", "file_unique_id": "clip", "file_size": len(audio)}
     sequence = count(1)
+    access_denied = "Only residents and members can manage door jingles."
+
+    async with sessions.begin() as session:
+        session.add(
+            User(telegram_id=alice["id"], username=alice["username"], tier=tier)
+        )
 
     async def download(_file, *, destination):
         destination.write(audio)
@@ -125,6 +144,9 @@ async def test_jingle_buttons_manage_the_senders_slots(settings, monkeypatch):
                 )
 
             assert any(command.command == "jingle" for command in get_bot_commands())
+            [denied] = await send(text="/jingle", chat=group, sender=other_user)
+            assert denied.text == access_denied
+            assert requests == []
             [menu] = await send(text="/jingle")
             assert "1. Empty\n2. 1.5 seconds\n3. Empty" in menu.text
             assert await send(document=audio_file) == []
@@ -197,5 +219,26 @@ async def test_jingle_buttons_manage_the_senders_slots(settings, monkeypatch):
             [missing] = await send(text="/jingle", sender=sender)
             assert "matching your Telegram account" in missing.text
             assert requests[-1] == ("GET", "/api/users/by-username/1001")
+
+            _, prompt = await tap(menu, "Upload to 3")
+            async with sessions.begin() as session:
+                await session.execute(
+                    update(User)
+                    .where(User.telegram_id == alice["id"])
+                    .values(tier=UserTier.guest)
+                )
+
+            request_count = len(requests)
+            download_count = bot.download.await_count
+            [denied] = await send(document=audio_file)
+            assert denied.text == access_denied
+            assert await send(document=audio_file) == []
+            assert bot.download.await_count == download_count
+            for label in ("Add jingle", "Replace 1", "Preview 1", "Delete 1"):
+                [denied] = await tap(menu, label)
+                assert denied.show_alert and denied.text == access_denied
+            [denied] = await tap(prompt, "Cancel")
+            assert denied.show_alert and denied.text == access_denied
+            assert len(requests) == request_count
     finally:
         await container.close()

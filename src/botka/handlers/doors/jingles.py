@@ -30,6 +30,8 @@ from aiohttp import ClientError
 from dishka.integrations.aiogram import FromDishka, inject
 from pydantic import ValidationError
 
+from botka.db.models import User as UserRecord
+from botka.db.models import UserTier
 from botka.handlers.doors.utils import usbutler_username
 from botka.services.jingle_audio import (
     InvalidJingleAudio,
@@ -44,6 +46,7 @@ logger = logging.getLogger(__name__)
 MAX_UPLOAD_BYTES = 10_000_000  # USButler's upload limit.
 UPLOAD_LIMIT = "Jingle files must be 10 MB or smaller."
 UPLOAD_FORMAT = "Use an audio-only WAV, MP3, or Ogg file (up to 10 MB)."
+_ACCESS_DENIED = "Only residents and members can manage door jingles."
 SLOTS = (1, 2, 3)
 _upload_events = SimpleEventIsolation()
 _audio_slots = asyncio.Semaphore(2)
@@ -53,6 +56,13 @@ class JingleAction(CallbackData, prefix="jingle"):
     owner_id: int
     action: Literal["menu", "add", "replace", "preview", "delete", "cancel"]
     slot: int = 0
+
+
+def _can_manage_jingles(user_record: UserRecord | None) -> bool:
+    return user_record is not None and user_record.tier in (
+        UserTier.resident,
+        UserTier.member,
+    )
 
 
 def _button(
@@ -239,11 +249,17 @@ async def _refresh_menu(
 @router.message(Command("jingle"))
 @inject
 async def jingle_handler(
-    message: Message, state: FSMContext, usbutler_service: FromDishka[UsbutlerService]
+    message: Message,
+    state: FSMContext,
+    usbutler_service: FromDishka[UsbutlerService],
+    user_record: UserRecord | None = None,
 ) -> None:
     user = message.from_user
     if user is None or message.sender_chat is not None:
         await message.reply("Send /jingle from your personal Telegram account.")
+        return
+    if not _can_manage_jingles(user_record):
+        await message.reply(_ACCESS_DENIED)
         return
     session = _upload_context(state, message)
     async with _upload_events.lock(session.key):
@@ -267,11 +283,15 @@ async def jingle_action_handler(
     bot: Bot,
     state: FSMContext,
     usbutler_service: FromDishka[UsbutlerService],
+    user_record: UserRecord | None = None,
 ) -> None:
     message = callback.message
     user = callback.from_user
     if user.id != callback_data.owner_id:
         await callback.answer("Open /jingle to manage your own clips.", show_alert=True)
+        return
+    if not _can_manage_jingles(user_record):
+        await callback.answer(_ACCESS_DENIED, show_alert=True)
         return
     if not isinstance(message, Message):
         await callback.answer("Open /jingle again to view your slots.", show_alert=True)
@@ -358,6 +378,7 @@ async def jingle_upload_handler(
     bot: Bot,
     state: FSMContext,
     usbutler_service: FromDishka[UsbutlerService],
+    user_record: UserRecord | None = None,
 ) -> None:
     session = _upload_context(state, message)
     async with _upload_events.lock(session.key):
@@ -366,6 +387,10 @@ async def jingle_upload_handler(
         attachment = _audio_attachment(message)
         if user is None or attachment is None or not _matches_prompt(message, upload):
             raise SkipHandler
+        if not _can_manage_jingles(user_record):
+            await session.clear()
+            await message.reply(_ACCESS_DENIED)
+            return
         audio = await _download_upload(bot, message, attachment)
         if audio is None:
             return

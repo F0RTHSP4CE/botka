@@ -23,7 +23,7 @@ COMMANDS: tuple[CommandInfo, ...] = (
     CommandInfo("help", "show this help message"),
     CommandInfo("open", "open only the main door (residents/members)", "Doors"),
     CommandInfo("open_gate", "open the gate", "Doors"),
-    CommandInfo("jingle", "manage your door jingles", "Doors"),
+    CommandInfo("jingle", "manage your door jingles (residents/members)", "Doors"),
     CommandInfo(
         "mac", "get a device registration link (residents/members)", "MAC tracker"
     ),
