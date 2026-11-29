@@ -1,6 +1,8 @@
 import io
 import json
+import math
 import shutil
+import struct
 import subprocess
 import wave
 
@@ -68,6 +70,36 @@ def test_prepare_jingle_crops_and_normalizes_input(
             2,
         )
         assert clip.getnframes() == expected_duration * 44_100
+    loudness, peak = measure(stored)
+    assert loudness == pytest.approx(-10, abs=0.1)
+    assert peak <= -1
+
+
+@pytest.mark.parametrize("gain", [1, 0.1])
+def test_prepare_jingle_reduces_volume_gaps_at_different_source_levels(tmp_path, gain):
+    source = tmp_path / "quiet-and-loud.wav"
+    ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        f"aevalsrc={gain}*if(lt(t\\,2)\\,0.04\\,0.4)*sin(2*PI*440*t):s=44100:d=4",
+        "-c:a",
+        "pcm_s16le",
+        str(source),
+    )
+    stored = prepare_jingle(source.read_bytes())
+
+    mean_squares = []
+    with wave.open(io.BytesIO(stored)) as clip:
+        rate = clip.getframerate()
+        for start in (0.5, 2.5):
+            clip.setpos(int(start * rate))
+            samples = struct.iter_unpack("<h", clip.readframes(rate))
+            mean_squares.append(sum(sample**2 for (sample,) in samples) / (rate * 2))
+
+    quiet, loud = mean_squares
+    gap_db = 10 * math.log10(loud / quiet)
+    assert gap_db <= 14  # The source has a 20 dB gap.
     loudness, peak = measure(stored)
     assert loudness == pytest.approx(-10, abs=0.1)
     assert peak <= -1

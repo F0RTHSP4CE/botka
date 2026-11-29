@@ -8,6 +8,7 @@ import pytest
 from aiogram import Bot, Dispatcher
 from aiogram.methods import (
     AnswerCallbackQuery,
+    EditMessageReplyMarkup,
     EditMessageText,
     SendDocument,
     SendMessage,
@@ -92,7 +93,7 @@ async def test_jingle_buttons_manage_the_senders_slots(
     sequence = count(1)
     access_denied = "Only residents and members can manage door jingles."
     processing = "⏳ Processing your jingle…"
-    status_id = 300
+    sent_ids = {}
 
     async with sessions.begin() as session:
         session.add(
@@ -106,7 +107,14 @@ async def test_jingle_buttons_manage_the_senders_slots(
 
     try:
         async with Bot("123:fake-token") as bot:
-            telegram = AsyncMock(return_value=SimpleNamespace(message_id=status_id))
+
+            async def make_request(_bot, method, **_kwargs):
+                if isinstance(method, SendMessage):
+                    sent_ids[id(method)] = next(sequence)
+                    return SimpleNamespace(message_id=sent_ids[id(method)])
+                return True
+
+            telegram = AsyncMock(side_effect=make_request)
             monkeypatch.setattr(bot.session, "make_request", telegram)
             monkeypatch.setattr(bot, "download", AsyncMock(side_effect=download))
 
@@ -128,16 +136,30 @@ async def test_jingle_buttons_manage_the_senders_slots(
                     }
                 )
 
-            def menu_message(menu, chat, menu_id):
+            def message_id(method):
+                if isinstance(method, EditMessageText):
+                    return method.message_id
+                return sent_ids[id(method)]
+
+            def bot_message(method, chat):
                 return {
-                    "message_id": menu_id,
+                    "message_id": message_id(method),
                     "date": 1,
                     "chat": chat,
                     "from": {"id": bot.id, "first_name": "Botka", "is_bot": True},
-                    "text": menu.text,
+                    "text": method.text,
                 }
 
-            async def tap(menu, label, *, chat=private, menu_id=100, sender=alice):
+            def next_prompt(methods, previous):
+                prompt, cleanup = methods
+                assert isinstance(prompt, SendMessage)
+                assert message_id(prompt) != message_id(previous)
+                assert isinstance(cleanup, EditMessageReplyMarkup)
+                assert cleanup.message_id == message_id(previous)
+                assert cleanup.reply_markup is None
+                return prompt
+
+            async def tap(menu, label, *, chat=private, sender=alice):
                 button = next(
                     button
                     for row in menu.reply_markup.inline_keyboard
@@ -149,7 +171,7 @@ async def test_jingle_buttons_manage_the_senders_slots(
                         "id": str(next(sequence)),
                         "from": sender,
                         "chat_instance": "test",
-                        "message": menu_message(menu, chat, menu_id),
+                        "message": bot_message(menu, chat),
                         "data": button.callback_data,
                     }
                 )
@@ -163,7 +185,8 @@ async def test_jingle_buttons_manage_the_senders_slots(
             assert await send(document=audio_file) == []
 
             _, prompt = await tap(menu, "Add jingle")
-            assert isinstance(prompt, EditMessageText)
+            assert isinstance(prompt, SendMessage)
+            assert prompt.reply_parameters.message_id == message_id(menu)
             assert "Send an audio file or voice message" in prompt.text
             assert "The first 15 seconds are kept." in prompt.text
 
@@ -174,16 +197,22 @@ async def test_jingle_buttons_manage_the_senders_slots(
                 patch.setattr(
                     "botka.handlers.doors.jingles.prepare_jingle", reject_audio
                 )
-                status, rejected = await send(document=audio_file)
+                status, rejected, *retry = await send(document=audio_file)
             assert status.text == processing
-            assert rejected.message_id == status_id and rejected.text == UPLOAD_FORMAT
+            assert (
+                rejected.message_id == message_id(status)
+                and rejected.text == UPLOAD_FORMAT
+            )
+            prompt = next_prompt(retry, prompt)
             assert ("POST", "/api/users/42/jingles") not in requests
 
-            status, saved, menu = await send(document=audio_file)
+            status, saved, cleanup, updated_menu = await send(document=audio_file)
             assert status.text == processing and status.disable_notification
-            assert saved.message_id == status_id
+            assert saved.message_id == message_id(status)
             assert saved.text == "Saved a 15-second jingle in slot 1."
-            assert menu.message_id == 100
+            assert cleanup.message_id == message_id(prompt)
+            assert updated_menu.message_id == message_id(menu)
+            menu = updated_menu
             assert "1. 15 seconds" in menu.text
             assert ("POST", "/api/users/42/jingles") in requests
 
@@ -194,11 +223,12 @@ async def test_jingle_buttons_manage_the_senders_slots(
             assert denied.show_alert
             assert len(requests) == request_count
 
-            _, prompt = await tap(group_menu, "Replace 2", chat=group, menu_id=200)
+            _, prompt = await tap(group_menu, "Replace 2", chat=group)
+            assert isinstance(prompt, SendMessage)
             assert "Reply to this message" in prompt.text
             assert await send(chat=group, document=audio_file) == []
             assert await send(document=audio_file) == []
-            reply = menu_message(prompt, group, 200)
+            reply = bot_message(prompt, group)
             assert (
                 await send(
                     chat=group,
@@ -208,31 +238,32 @@ async def test_jingle_buttons_manage_the_senders_slots(
                 )
                 == []
             )
-            status, saved, group_menu = await send(
+            status, saved, cleanup, updated_menu = await send(
                 chat=group, voice={**audio_file, "duration": 1}, reply_to_message=reply
             )
             assert status.text == processing and status.chat_id == group["id"]
-            assert saved.message_id == status_id
+            assert saved.message_id == message_id(status)
             assert saved.text == "Saved a 15-second jingle in slot 2."
-            assert group_menu.message_id == 200
+            assert cleanup.message_id == message_id(prompt)
+            assert updated_menu.message_id == message_id(group_menu)
+            group_menu = updated_menu
             assert "2. 15 seconds" in group_menu.text
             assert ("PUT", "/api/users/42/jingles/2") in requests
 
-            _, preview = await tap(group_menu, "Preview 2", chat=group, menu_id=200)
+            _, preview = await tap(group_menu, "Preview 2", chat=group)
             assert isinstance(preview, SendDocument)
             assert preview.document.filename == "jingle-2.wav"
             assert preview.document.data == wav
 
-            _, group_menu = await tap(group_menu, "Delete 2", chat=group, menu_id=200)
+            _, group_menu = await tap(group_menu, "Delete 2", chat=group)
             assert "2. Empty" in group_menu.text
             assert "Deleted the jingle in slot 2." in group_menu.text
             assert ("DELETE", "/api/users/42/jingles/2") in requests
 
-            _, youtube_prompt = await tap(
-                group_menu, "Upload to 2", chat=group, menu_id=200
-            )
+            _, youtube_prompt = await tap(group_menu, "Upload to 2", chat=group)
+            assert isinstance(youtube_prompt, SendMessage)
             assert "YouTube video link" in youtube_prompt.text
-            reply = menu_message(youtube_prompt, group, 200)
+            reply = bot_message(youtube_prompt, group)
             link = "https://youtu.be/aqz-KE-bpKQ?si=share&list=playlist"
             youtube = Mock(side_effect=[YouTubeDownloadError("unavailable"), wav])
             monkeypatch.setattr(
@@ -241,57 +272,117 @@ async def test_jingle_buttons_manage_the_senders_slots(
 
             assert await send(chat=group, text=link) == []
             assert (
-                await send(chat=group, text=link, sender=other_user, reply_to_message=reply)
+                await send(
+                    chat=group, text=link, sender=other_user, reply_to_message=reply
+                )
                 == []
             )
-            [invalid] = await send(
-                chat=group,
-                text="https://youtube.com.example.org/watch?v=aqz-KE-bpKQ",
-                reply_to_message=reply,
+            source_retry = next_prompt(
+                await send(
+                    chat=group,
+                    text="https://youtube.com.example.org/watch?v=aqz-KE-bpKQ",
+                    reply_to_message=reply,
+                ),
+                youtube_prompt,
             )
-            assert "link to a YouTube video" in invalid.text
-            [start] = await send(chat=group, text=link, reply_to_message=reply)
-            assert start.message_id == 200 and "the start timestamp" in start.text
-            [invalid] = await send(chat=group, text="0:60", reply_to_message=reply)
-            assert "a valid start timestamp" in invalid.text
-            [end] = await send(chat=group, text="1:02.5", reply_to_message=reply)
-            assert end.message_id == 200 and "the end timestamp" in end.text
+            assert "couldn’t be read as a YouTube video link" in source_retry.text
+            link_id = next(sequence)
+            start = next_prompt(
+                await send(
+                    chat=group,
+                    text=link,
+                    message_id=link_id,
+                    reply_to_message=bot_message(source_retry, group),
+                ),
+                source_retry,
+            )
+            assert "Reply to this message with the start timestamp" in start.text
+            assert start.reply_parameters.message_id == link_id
+            assert await send(chat=group, text="1:02.5", reply_to_message=reply) == []
+            start_retry = next_prompt(
+                await send(
+                    chat=group, text="0:60", reply_to_message=bot_message(start, group)
+                ),
+                start,
+            )
+            assert "That timestamp couldn’t be read" in start_retry.text
+            end = next_prompt(
+                await send(
+                    chat=group,
+                    text="1:02.5",
+                    reply_to_message=bot_message(start_retry, group),
+                ),
+                start_retry,
+            )
+            assert "Reply to this message with the end timestamp" in end.text
+            [stale_cancel] = await tap(start, "Cancel", chat=group)
+            assert isinstance(stale_cancel, AnswerCallbackQuery)
+            assert (
+                await send(
+                    chat=group,
+                    text="1:17.5",
+                    reply_to_message=bot_message(start_retry, group),
+                )
+                == []
+            )
             for time in ("1:02.5", "1:01", "1:17.501"):
-                [invalid] = await send(chat=group, text=time, reply_to_message=reply)
-                assert "within 15 seconds" in invalid.text
+                end = next_prompt(
+                    await send(
+                        chat=group, text=time, reply_to_message=bot_message(end, group)
+                    ),
+                    end,
+                )
+                assert "within 15 seconds" in end.text
             youtube.assert_not_called()
 
             download_count = bot.download.await_count
             request_count = len(requests)
-            status, failed = await send(chat=group, text="1:17.5", reply_to_message=reply)
+            status, failed, *retry = await send(
+                chat=group, text="1:17.5", reply_to_message=bot_message(end, group)
+            )
             assert status.text == processing
-            assert "resend the end time" in failed.text
+            assert "Couldn’t download audio" in failed.text
+            end = next_prompt(retry, end)
+            assert "Reply to this message with the end timestamp" in end.text
             assert ("PUT", "/api/users/42/jingles/2") not in requests[request_count:]
-            status, saved, group_menu = await send(
-                chat=group, text="1:17.5", reply_to_message=reply
+            status, saved, cleanup, updated_menu = await send(
+                chat=group, text="1:17.5", reply_to_message=bot_message(end, group)
             )
             assert saved.text == "Saved a 15-second jingle in slot 2."
-            assert group_menu.message_id == 200
-            assert requests[request_count:].count(("PUT", "/api/users/42/jingles/2")) == 1
+            assert cleanup.message_id == message_id(end)
+            assert updated_menu.message_id == message_id(group_menu)
+            assert (
+                requests[request_count:].count(("PUT", "/api/users/42/jingles/2")) == 1
+            )
             assert youtube.call_args_list == [call("aqz-KE-bpKQ", 62500, 77500)] * 2
             assert bot.download.await_count == download_count
-            assert await send(chat=group, text="1:17.5", reply_to_message=reply) == []
+            assert (
+                await send(
+                    chat=group, text="1:17.5", reply_to_message=bot_message(end, group)
+                )
+                == []
+            )
 
             _, prompt = await tap(menu, "Upload to 3")
             with monkeypatch.context() as patch:
                 patch.setattr("botka.handlers.doors.jingles.MAX_UPLOAD_BYTES", 1)
-                status, rejected = await send(
+                status, rejected, *retry = await send(
                     document={**audio_file, "file_size": None}
                 )
             assert status.text == processing
-            assert rejected.message_id == status_id and rejected.text == UPLOAD_LIMIT
-            [prompt] = await send(text=link)
+            assert (
+                rejected.message_id == message_id(status)
+                and rejected.text == UPLOAD_LIMIT
+            )
+            prompt = next_prompt(retry, prompt)
+            prompt = next_prompt(await send(text=link), prompt)
             assert "start timestamp" in prompt.text
             assert await send(text="/visit") == []
-            [prompt] = await send(text="2")
+            prompt = next_prompt(await send(text="2"), prompt)
             assert "end timestamp" in prompt.text
-            _, menu = await tap(prompt, "Cancel")
-            assert "3. Empty" in menu.text
+            _, canceled = await tap(prompt, "Cancel")
+            assert canceled.message_id == message_id(prompt)
+            assert canceled.text == "Jingle upload canceled."
             assert await send(document=audio_file) == []
             assert await send(text="3") == []
             assert ("PUT", "/api/users/42/jingles/3") not in requests
@@ -319,8 +410,9 @@ async def test_jingle_buttons_manage_the_senders_slots(
 
             request_count = len(requests)
             download_count = bot.download.await_count
-            [denied] = await send(document=audio_file)
+            denied, cleanup = await send(document=audio_file)
             assert denied.text == access_denied
+            assert cleanup.message_id == message_id(prompt)
             assert await send(document=audio_file) == []
             assert bot.download.await_count == download_count
             for label in ("Add jingle", "Replace 1", "Preview 1", "Delete 1"):

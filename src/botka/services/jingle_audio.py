@@ -15,6 +15,7 @@ MAX_TRUE_PEAK = -1
 _STEREO = ("-ar", str(SAMPLE_RATE), "-ac", str(CHANNELS))
 _FLOAT_PCM = ("-f", "f32le", *_STEREO)
 _INT_PCM = ("-f", "s16le", *_STEREO)
+_COMPRESSOR = "acompressor=ratio=4:attack=10:release=120:detection=rms:link=maximum"
 _LOUDNORM = f"loudnorm=I={TARGET_LUFS}:TP={MAX_TRUE_PEAK}:LRA=50"
 _MEASUREMENTS = ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")
 
@@ -97,7 +98,7 @@ def _measure(pcm: bytes, source: tuple[str, ...], *filters: str) -> dict[str, fl
 
 
 def prepare_jingle(audio: bytes) -> bytes:
-    """Crop the decoded audio, fade the tail, then normalize the final stereo WAV."""
+    """Crop and compress the decoded audio, then normalize it to a stereo WAV."""
     decoded = _ffmpeg(
         audio,
         ("-format_whitelist", "wav,mp3,ogg"),
@@ -114,21 +115,28 @@ def prepare_jingle(audio: bytes) -> bytes:
     pcm = decoded.stdout[: frames * frame_size]
     stats = _measure(pcm, _FLOAT_PCM)
 
-    filters = ""
+    filters = []
     if math.isfinite(stats["input_i"]):
-        normalization = ":".join(
-            (
-                _LOUDNORM,
-                f"measured_I={stats['input_i']}",
-                f"measured_TP={stats['input_tp']}",
-                f"measured_LRA={stats['input_lra']}",
-                f"measured_thresh={stats['input_thresh']}",
-                f"offset={stats['target_offset']}",
-                "linear=true",
+        # Set the threshold relative to the source so quieter clips get compression too.
+        threshold = max(-60, min(-12, stats["input_i"] - 12))
+        filters.append(f"{_COMPRESSOR}:threshold={threshold:.2f}dB")
+        stats = _measure(pcm, _FLOAT_PCM, *filters)
+
+    if math.isfinite(stats["input_i"]):
+        filters.append(
+            ":".join(
+                (
+                    _LOUDNORM,
+                    f"measured_I={stats['input_i']}",
+                    f"measured_TP={stats['input_tp']}",
+                    f"measured_LRA={stats['input_lra']}",
+                    f"measured_thresh={stats['input_thresh']}",
+                    f"offset={stats['target_offset']}",
+                    "linear=true",
+                )
             )
         )
-        filters = f"{normalization}"
-    normalized = _filter_pcm(pcm, _FLOAT_PCM, filters, *_INT_PCM)
+    normalized = _filter_pcm(pcm, _FLOAT_PCM, ",".join(filters) or "anull", *_INT_PCM)
     normalized = normalized[: frames * CHANNELS * 2]
 
     # Measure the resampled, quantized output rather than the limiter's internal signal.

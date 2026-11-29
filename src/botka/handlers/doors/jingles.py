@@ -117,10 +117,10 @@ def _upload_context(state: FSMContext, message: Message) -> FSMContext:
 
 
 def _matches_prompt(message: Message, upload: dict) -> bool:
-    if message.sender_chat is not None or "message_id" not in upload:
+    if message.sender_chat is not None or "prompt_id" not in upload:
         return False
     if message.reply_to_message is not None:
-        return message.reply_to_message.message_id == upload["message_id"]
+        return message.reply_to_message.message_id == upload["prompt_id"]
     return message.chat.type == "private"
 
 
@@ -142,24 +142,22 @@ def _audio_attachment(message: Message) -> Audio | Voice | Document | None:
     return message.audio or message.voice or message.document
 
 
-async def _download_upload(
-    bot: Bot, message: Message, attachment: Audio | Voice | Document, status_id: int
-) -> bytes | None:
+class _UploadRejected(Exception):
+    pass
+
+
+async def _download_upload(bot: Bot, attachment: Audio | Voice | Document) -> bytes:
     try:
         with _UploadBuffer() as buffer:
             await bot.download(attachment, destination=buffer)
             audio = buffer.getvalue()
-    except OverflowError:
-        error = UPLOAD_LIMIT
-    except (TelegramAPIError, ClientError, TimeoutError):
-        error = "Telegram couldn’t deliver that audio file. Try sending it again."
-    else:
-        if audio:
-            return audio
-        error = "The audio file was empty."
-
-    await _edit_jingle_message(bot, message, status_id, error)
-    return None
+    except OverflowError as exc:
+        raise _UploadRejected(UPLOAD_LIMIT) from exc
+    except (TelegramAPIError, ClientError, TimeoutError) as exc:
+        raise _UploadRejected("Telegram couldn’t deliver that audio file.") from exc
+    if not audio:
+        raise _UploadRejected("The audio file was empty.")
+    return audio
 
 
 class _AccountUnavailable(Exception):
@@ -206,7 +204,7 @@ async def _edit_jingle_message(
     message_id: int,
     text: str,
     keyboard: InlineKeyboardMarkup | None = None,
-) -> int:
+) -> None:
     try:
         await bot.edit_message_text(
             chat_id=message.chat.id,
@@ -217,15 +215,64 @@ async def _edit_jingle_message(
     except TelegramBadRequest as exc:
         reason = str(exc).lower()
         if "message is not modified" in reason:
-            return message_id
+            return
         if (
             "message to edit not found" not in reason
             and "message can't be edited" not in reason
         ):
             raise
-        sent = await message.reply(text, reply_markup=keyboard)
-        return sent.message_id
-    return message_id
+        await message.reply(text, reply_markup=keyboard)
+
+
+async def _remove_prompt_buttons(bot: Bot, message: Message, prompt_id: int) -> None:
+    try:
+        await bot.edit_message_reply_markup(
+            chat_id=message.chat.id, message_id=prompt_id
+        )
+    except TelegramAPIError:
+        logger.debug("Could not remove jingle prompt buttons", exc_info=True)
+
+
+async def _send_upload_prompt(
+    bot: Bot,
+    message: Message,
+    session: FSMContext,
+    upload: dict,
+    user: User,
+    notice: str = "",
+) -> None:
+    instruction = (
+        "Send" if message.chat.type == "private" else "Reply to this message with"
+    )
+    if "start_ms" in upload:
+        text = (
+            f"{instruction} the end timestamp. The clip can be up to {MAX_SECONDS} seconds."
+            f"\n{_TIMESTAMP_FORMAT}"
+            f"\n\n{instruction} the YouTube link again to choose a new start time."
+        )
+    elif "video_id" in upload:
+        text = f"{instruction} the start timestamp.\n{_TIMESTAMP_FORMAT}"
+    else:
+        slot = upload["slot"]
+        target = f"Upload to slot {slot}" if slot else "Add a jingle"
+        text = (
+            f"{target}\n\n{instruction} an audio file or voice message.\n{UPLOAD_FORMAT} "
+            f"The first {MAX_SECONDS} seconds are kept."
+            f"\n\n{instruction} a YouTube video link to pick a clip."
+        )
+        if slot is None:
+            text += "\n\nIf all three slots are full, this replaces the oldest clip."
+
+    if notice:
+        text = f"{notice}\n\n{text}"
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[[_button("Cancel", user.id, "cancel")]]
+    )
+    prompt = await message.reply(text, reply_markup=keyboard)
+    previous_id = upload.get("prompt_id")
+    await session.set_data({**upload, "prompt_id": prompt.message_id})
+    if previous_id is not None:
+        await _remove_prompt_buttons(bot, message, previous_id)
 
 
 async def _select_youtube_clip(
@@ -233,49 +280,29 @@ async def _select_youtube_clip(
 ) -> Callable[[], bytes] | None:
     text = (message.text or "").strip()
     video_id = youtube_video_id(text)
-    instruction = (
-        "Send" if message.chat.type == "private" else "Reply to this message with"
-    )
+    notice = ""
     if video_id is not None:
         upload["video_id"] = video_id
         upload.pop("start_ms", None)
-        prompt = f"{instruction} the start timestamp.\n{_TIMESTAMP_FORMAT}"
     elif "video_id" not in upload:
         if message.reply_to_message is None and not text.lower().startswith(
             ("https://", "http://", "www.", "youtube.com", "youtu.be")
         ):
             raise SkipHandler
-        await message.reply("Send a link to a YouTube video, or send an audio file.")
-        return None
+        notice = "That link couldn’t be read as a YouTube video link."
     else:
         timestamp = parse_timestamp(text)
         start = upload.get("start_ms")
         if timestamp is None:
-            prompt = (
-                f"{instruction} a valid {'start' if start is None else 'end'} timestamp."
-                f"\n{_TIMESTAMP_FORMAT}"
-            )
+            notice = "That timestamp couldn’t be read."
         elif start is None:
             upload["start_ms"] = timestamp
-            prompt = (
-                f"{instruction} the end timestamp. The clip can be up to {MAX_SECONDS} seconds."
-                f"\n{_TIMESTAMP_FORMAT}"
-            )
         elif not 0 < timestamp - start <= MAX_SECONDS * 1000:
-            prompt = (
-                f"{instruction} an end timestamp after the start and within "
-                f"{MAX_SECONDS} seconds of it.\n{_TIMESTAMP_FORMAT}"
-            )
+            notice = f"The end must be after the start and within {MAX_SECONDS} seconds of it."
         else:
             return partial(prepare_youtube_jingle, upload["video_id"], start, timestamp)
 
-    keyboard = InlineKeyboardMarkup(
-        inline_keyboard=[[_button("Cancel", user.id, "cancel")]]
-    )
-    upload["message_id"] = await _edit_jingle_message(
-        bot, message, upload["message_id"], prompt, keyboard
-    )
-    await session.set_data(upload)
+    await _send_upload_prompt(bot, message, session, upload, user, notice)
     return None
 
 
@@ -305,6 +332,7 @@ async def _refresh_menu(
 @inject
 async def jingle_handler(
     message: Message,
+    bot: Bot,
     state: FSMContext,
     usbutler_service: FromDishka[UsbutlerService],
     user_record: UserRecord | None = None,
@@ -318,7 +346,10 @@ async def jingle_handler(
         return
     session = _upload_context(state, message)
     async with _upload_events.lock(session.key):
+        upload = await session.get_data()
         await session.clear()
+        if (prompt_id := upload.get("prompt_id")) is not None:
+            await _remove_prompt_buttons(bot, message, prompt_id)
         try:
             user_id = await _account_id(usbutler_service, user)
             text, keyboard = _menu(
@@ -361,34 +392,26 @@ async def jingle_action_handler(
     session = _upload_context(state, message)
     async with _upload_events.lock(session.key):
         if action in ("add", "replace"):
-            target_slot = slot if action == "replace" else None
-            target = f"Upload to slot {slot}" if target_slot else "Add a jingle"
-            instruction = (
-                "Send" if message.chat.type == "private" else "Reply to this message with"
-            )
-            text = (
-                f"{target}\n\n{instruction} an audio file or voice message.\n{UPLOAD_FORMAT} "
-                f"The first {MAX_SECONDS} seconds are kept."
-                f"\n\n{instruction} a YouTube video link to pick a clip."
-            )
-            if action == "add":
-                text += (
-                    "\n\nIf all three slots are full, this replaces the oldest clip."
-                )
-            keyboard = InlineKeyboardMarkup(
-                inline_keyboard=[[_button("Cancel", user.id, "cancel")]]
-            )
-            prompt_id = await _edit_jingle_message(
-                bot, message, message.message_id, text, keyboard
-            )
-            await session.set_data({"message_id": prompt_id, "slot": target_slot})
+            previous = await session.get_data()
+            upload = {
+                "menu_id": message.message_id,
+                "slot": slot if action == "replace" else None,
+                "prompt_id": previous.get("prompt_id"),
+            }
+            await _send_upload_prompt(bot, message, session, upload, user)
             return
 
         if action == "cancel":
             upload = await session.get_data()
-            if upload.get("message_id") == message.message_id:
-                await session.clear()
-        if action in ("menu", "cancel"):
+            if upload.get("prompt_id") != message.message_id:
+                return
+            await session.clear()
+            await _edit_jingle_message(
+                bot, message, message.message_id, "Jingle upload canceled."
+            )
+            return
+
+        if action == "menu":
             await _refresh_menu(
                 bot, message, message.message_id, usbutler_service, user
             )
@@ -450,13 +473,18 @@ async def jingle_upload_handler(
         if not _can_manage_jingles(user_record):
             await session.clear()
             await message.reply(_ACCESS_DENIED)
+            await _remove_prompt_buttons(bot, message, upload["prompt_id"])
             return
         if attachment is not None:
+            upload.pop("video_id", None)
+            upload.pop("start_ms", None)
             if (
                 attachment.file_size is not None
                 and attachment.file_size > MAX_UPLOAD_BYTES
             ):
-                await message.reply(UPLOAD_LIMIT)
+                await _send_upload_prompt(
+                    bot, message, session, upload, user, UPLOAD_LIMIT
+                )
                 return
         else:
             process_audio = await _select_youtube_clip(
@@ -470,8 +498,11 @@ async def jingle_upload_handler(
         )
         status_id = status.message_id
         if attachment is not None:
-            audio = await _download_upload(bot, message, attachment, status_id)
-            if audio is None:
+            try:
+                audio = await _download_upload(bot, attachment)
+            except _UploadRejected as exc:
+                await _edit_jingle_message(bot, message, status_id, str(exc))
+                await _send_upload_prompt(bot, message, session, upload, user)
                 return
             process_audio = partial(prepare_jingle, audio)
 
@@ -490,9 +521,10 @@ async def jingle_upload_handler(
                 logger.info("YouTube jingle failed: %s", exc)
                 error = (
                     "Couldn’t download audio for that clip. Check that the video is public "
-                    "and the timestamps are within it, then resend the end time or send another link."
+                    "and the timestamps are within it."
                 )
             await _edit_jingle_message(bot, message, status_id, error)
+            await _send_upload_prompt(bot, message, session, upload, user)
             return
         except JingleAudioUnavailable:
             logger.exception("Jingle audio processing failed")
@@ -500,8 +532,9 @@ async def jingle_upload_handler(
                 bot,
                 message,
                 status_id,
-                "Audio processing is temporarily unavailable. Try again later.",
+                "Audio processing is temporarily unavailable.",
             )
+            await _send_upload_prompt(bot, message, session, upload, user)
             return
 
         try:
@@ -512,6 +545,7 @@ async def jingle_upload_handler(
             notice = _error_text(exc)
             if notice in (UPLOAD_FORMAT, UPLOAD_LIMIT):
                 await _edit_jingle_message(bot, message, status_id, notice)
+                await _send_upload_prompt(bot, message, session, upload, user)
                 return
         else:
             notice = (
@@ -520,10 +554,11 @@ async def jingle_upload_handler(
 
         await session.clear()
         await _edit_jingle_message(bot, message, status_id, notice)
+        await _remove_prompt_buttons(bot, message, upload["prompt_id"])
         await _refresh_menu(
             bot,
             message,
-            upload["message_id"],
+            upload["menu_id"],
             usbutler_service,
             user,
             user_id=user_id,
