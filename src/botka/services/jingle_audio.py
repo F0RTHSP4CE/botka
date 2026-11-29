@@ -114,6 +114,7 @@ def prepare_jingle(audio: bytes) -> bytes:
     pcm = decoded.stdout[: frames * frame_size]
     stats = _measure(pcm, _FLOAT_PCM)
 
+    filters = ""
     if math.isfinite(stats["input_i"]):
         normalization = ":".join(
             (
