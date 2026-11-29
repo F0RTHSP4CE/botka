@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import replace
+from functools import partial
 from http import HTTPStatus
 from io import BytesIO
 from typing import Literal
@@ -39,6 +41,12 @@ from botka.services.jingle_audio import (
     JingleAudioUnavailable,
     prepare_jingle,
 )
+from botka.services.jingle_youtube import (
+    YouTubeDownloadError,
+    parse_timestamp,
+    prepare_youtube_jingle,
+    youtube_video_id,
+)
 from botka.services.usbutler_service import Jingle, UsbutlerService
 
 router = Router(name=__name__)
@@ -48,6 +56,7 @@ MAX_UPLOAD_BYTES = 10_000_000  # USButler's upload limit.
 UPLOAD_LIMIT = "Jingle files must be 10 MB or smaller."
 UPLOAD_FORMAT = "Use an audio-only WAV, MP3, or Ogg file (up to 10 MB)."
 _ACCESS_DENIED = "Only residents and members can manage door jingles."
+_TIMESTAMP_FORMAT = "Use seconds, MM:SS, or HH:MM:SS (for example, 1:23.5)."
 SLOTS = (1, 2, 3)
 _upload_events = SimpleEventIsolation()
 _audio_slots = asyncio.Semaphore(2)
@@ -219,6 +228,57 @@ async def _edit_jingle_message(
     return message_id
 
 
+async def _select_youtube_clip(
+    bot: Bot, message: Message, session: FSMContext, upload: dict, user: User
+) -> Callable[[], bytes] | None:
+    text = (message.text or "").strip()
+    video_id = youtube_video_id(text)
+    instruction = (
+        "Send" if message.chat.type == "private" else "Reply to this message with"
+    )
+    if video_id is not None:
+        upload["video_id"] = video_id
+        upload.pop("start_ms", None)
+        prompt = f"{instruction} the start timestamp.\n{_TIMESTAMP_FORMAT}"
+    elif "video_id" not in upload:
+        if message.reply_to_message is None and not text.lower().startswith(
+            ("https://", "http://", "www.", "youtube.com", "youtu.be")
+        ):
+            raise SkipHandler
+        await message.reply("Send a link to a YouTube video, or send an audio file.")
+        return None
+    else:
+        timestamp = parse_timestamp(text)
+        start = upload.get("start_ms")
+        if timestamp is None:
+            prompt = (
+                f"{instruction} a valid {'start' if start is None else 'end'} timestamp."
+                f"\n{_TIMESTAMP_FORMAT}"
+            )
+        elif start is None:
+            upload["start_ms"] = timestamp
+            prompt = (
+                f"{instruction} the end timestamp. The clip can be up to {MAX_SECONDS} seconds."
+                f"\n{_TIMESTAMP_FORMAT}"
+            )
+        elif not 0 < timestamp - start <= MAX_SECONDS * 1000:
+            prompt = (
+                f"{instruction} an end timestamp after the start and within "
+                f"{MAX_SECONDS} seconds of it.\n{_TIMESTAMP_FORMAT}"
+            )
+        else:
+            return partial(prepare_youtube_jingle, upload["video_id"], start, timestamp)
+
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[[_button("Cancel", user.id, "cancel")]]
+    )
+    upload["message_id"] = await _edit_jingle_message(
+        bot, message, upload["message_id"], prompt, keyboard
+    )
+    await session.set_data(upload)
+    return None
+
+
 async def _refresh_menu(
     bot: Bot,
     message: Message,
@@ -304,13 +364,12 @@ async def jingle_action_handler(
             target_slot = slot if action == "replace" else None
             target = f"Upload to slot {slot}" if target_slot else "Add a jingle"
             instruction = (
-                "Send an audio file or voice message."
-                if message.chat.type == "private"
-                else "Reply to this message with an audio file or voice message."
+                "Send" if message.chat.type == "private" else "Reply to this message with"
             )
             text = (
-                f"{target}\n\n{instruction}\n{UPLOAD_FORMAT} "
+                f"{target}\n\n{instruction} an audio file or voice message.\n{UPLOAD_FORMAT} "
                 f"The first {MAX_SECONDS} seconds are kept."
+                f"\n\n{instruction} a YouTube video link to pick a clip."
             )
             if action == "add":
                 text += (
@@ -369,7 +428,10 @@ async def jingle_action_handler(
         )
 
 
-@router.message(F.audio | F.voice | F.document, _awaiting_upload)
+@router.message(
+    F.audio | F.voice | F.document | (F.text & ~F.text.startswith("/")),
+    _awaiting_upload,
+)
 @inject
 async def jingle_upload_handler(
     message: Message,
@@ -383,23 +445,35 @@ async def jingle_upload_handler(
         upload = await session.get_data()
         user = message.from_user
         attachment = _audio_attachment(message)
-        if user is None or attachment is None or not _matches_prompt(message, upload):
+        if user is None or not _matches_prompt(message, upload):
             raise SkipHandler
         if not _can_manage_jingles(user_record):
             await session.clear()
             await message.reply(_ACCESS_DENIED)
             return
-        if attachment.file_size is not None and attachment.file_size > MAX_UPLOAD_BYTES:
-            await message.reply(UPLOAD_LIMIT)
-            return
+        if attachment is not None:
+            if (
+                attachment.file_size is not None
+                and attachment.file_size > MAX_UPLOAD_BYTES
+            ):
+                await message.reply(UPLOAD_LIMIT)
+                return
+        else:
+            process_audio = await _select_youtube_clip(
+                bot, message, session, upload, user
+            )
+            if process_audio is None:
+                return
 
         status = await message.reply(
             "⏳ Processing your jingle…", disable_notification=True
         )
         status_id = status.message_id
-        audio = await _download_upload(bot, message, attachment, status_id)
-        if audio is None:
-            return
+        if attachment is not None:
+            audio = await _download_upload(bot, message, attachment, status_id)
+            if audio is None:
+                return
+            process_audio = partial(prepare_jingle, audio)
 
         try:
             user_id = await _account_id(usbutler_service, user)
@@ -409,9 +483,16 @@ async def jingle_upload_handler(
 
         try:
             async with _audio_slots:
-                wav = await asyncio.to_thread(prepare_jingle, audio)
-        except InvalidJingleAudio:
-            await _edit_jingle_message(bot, message, status_id, UPLOAD_FORMAT)
+                wav = await asyncio.to_thread(process_audio)
+        except (YouTubeDownloadError, InvalidJingleAudio) as exc:
+            error = UPLOAD_FORMAT
+            if attachment is None:
+                logger.info("YouTube jingle failed: %s", exc)
+                error = (
+                    "Couldn’t download audio for that clip. Check that the video is public "
+                    "and the timestamps are within it, then resend the end time or send another link."
+                )
+            await _edit_jingle_message(bot, message, status_id, error)
             return
         except JingleAudioUnavailable:
             logger.exception("Jingle audio processing failed")

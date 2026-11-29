@@ -1,7 +1,7 @@
 from functools import partial
 from itertools import count
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock, call
 
 import httpx
 import pytest
@@ -22,6 +22,7 @@ from botka.handlers.doors.jingles import UPLOAD_FORMAT, UPLOAD_LIMIT, router
 from botka.handlers.help.commands import get_bot_commands
 from botka.middlewares import UserSyncMiddleware
 from botka.services.jingle_audio import InvalidJingleAudio
+from botka.services.jingle_youtube import YouTubeDownloadError
 
 
 @pytest.mark.parametrize("tier", [UserTier.member, UserTier.resident])
@@ -227,6 +228,55 @@ async def test_jingle_buttons_manage_the_senders_slots(
             assert "Deleted the jingle in slot 2." in group_menu.text
             assert ("DELETE", "/api/users/42/jingles/2") in requests
 
+            _, youtube_prompt = await tap(
+                group_menu, "Upload to 2", chat=group, menu_id=200
+            )
+            assert "YouTube video link" in youtube_prompt.text
+            reply = menu_message(youtube_prompt, group, 200)
+            link = "https://youtu.be/aqz-KE-bpKQ?si=share&list=playlist"
+            youtube = Mock(side_effect=[YouTubeDownloadError("unavailable"), wav])
+            monkeypatch.setattr(
+                "botka.handlers.doors.jingles.prepare_youtube_jingle", youtube
+            )
+
+            assert await send(chat=group, text=link) == []
+            assert (
+                await send(chat=group, text=link, sender=other_user, reply_to_message=reply)
+                == []
+            )
+            [invalid] = await send(
+                chat=group,
+                text="https://youtube.com.example.org/watch?v=aqz-KE-bpKQ",
+                reply_to_message=reply,
+            )
+            assert "link to a YouTube video" in invalid.text
+            [start] = await send(chat=group, text=link, reply_to_message=reply)
+            assert start.message_id == 200 and "the start timestamp" in start.text
+            [invalid] = await send(chat=group, text="0:60", reply_to_message=reply)
+            assert "a valid start timestamp" in invalid.text
+            [end] = await send(chat=group, text="1:02.5", reply_to_message=reply)
+            assert end.message_id == 200 and "the end timestamp" in end.text
+            for time in ("1:02.5", "1:01", "1:17.501"):
+                [invalid] = await send(chat=group, text=time, reply_to_message=reply)
+                assert "within 15 seconds" in invalid.text
+            youtube.assert_not_called()
+
+            download_count = bot.download.await_count
+            request_count = len(requests)
+            status, failed = await send(chat=group, text="1:17.5", reply_to_message=reply)
+            assert status.text == processing
+            assert "resend the end time" in failed.text
+            assert ("PUT", "/api/users/42/jingles/2") not in requests[request_count:]
+            status, saved, group_menu = await send(
+                chat=group, text="1:17.5", reply_to_message=reply
+            )
+            assert saved.text == "Saved a 15-second jingle in slot 2."
+            assert group_menu.message_id == 200
+            assert requests[request_count:].count(("PUT", "/api/users/42/jingles/2")) == 1
+            assert youtube.call_args_list == [call("aqz-KE-bpKQ", 62500, 77500)] * 2
+            assert bot.download.await_count == download_count
+            assert await send(chat=group, text="1:17.5", reply_to_message=reply) == []
+
             _, prompt = await tap(menu, "Upload to 3")
             with monkeypatch.context() as patch:
                 patch.setattr("botka.handlers.doors.jingles.MAX_UPLOAD_BYTES", 1)
@@ -235,9 +285,15 @@ async def test_jingle_buttons_manage_the_senders_slots(
                 )
             assert status.text == processing
             assert rejected.message_id == status_id and rejected.text == UPLOAD_LIMIT
+            [prompt] = await send(text=link)
+            assert "start timestamp" in prompt.text
+            assert await send(text="/visit") == []
+            [prompt] = await send(text="2")
+            assert "end timestamp" in prompt.text
             _, menu = await tap(prompt, "Cancel")
             assert "3. Empty" in menu.text
             assert await send(document=audio_file) == []
+            assert await send(text="3") == []
             assert ("PUT", "/api/users/42/jingles/3") not in requests
 
             request_count = len(requests)
